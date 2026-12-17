@@ -177,6 +177,21 @@ struct HUDView: View {
         return nil
     }
 
+    private func compactAgentLabel(_ s: ContextSnapshot) -> String {
+        switch s.sourceLabel {
+        case "Antigravity": return "AGY"
+        default: return s.sourceLabel
+        }
+    }
+
+    private func compactModelLabel(_ s: ContextSnapshot, agentLabel: String) -> String {
+        let label = s.pricing.label
+        if agentLabel.hasPrefix("Claude"), label.hasPrefix("Claude ") {
+            return String(label.dropFirst("Claude ".count))
+        }
+        return label
+    }
+
     private var collapsedPill: some View {
         let activeQuota = store.snapshot.flatMap { activeUsageQuota($0) }
         let dotColor: Color = {
@@ -187,12 +202,27 @@ struct HUDView: View {
         }()
         return HStack(spacing: 7) {
             ZStack {
-                HStack(spacing: 6) {
+                HStack(spacing: 5.5) {
                     Circle()
                         .fill(dotColor)
                         .frame(width: 6, height: 6)
 
                     if let s = store.snapshot {
+                        let agentLabel = compactAgentLabel(s)
+                        let modelLabel = compactModelLabel(s, agentLabel: agentLabel)
+                        Text(agentLabel)
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(activeAccent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(activeAccent.opacity(isDark ? 0.16 : 0.11))
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        Text(modelLabel)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("·")
+                            .foregroundStyle(.tertiary)
                         if let q = activeQuota {
                             Text("5h \(Int(q.remainingPercent.rounded()))%")
                                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
