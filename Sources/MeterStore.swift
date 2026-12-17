@@ -1,0 +1,219 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+@MainActor
+final class MeterStore: ObservableObject {
+    @Published var snapshot: ContextSnapshot?
+    @Published var activeTip: HoverTip? = nil
+    @Published var settings: MeterSettings = DataReader.shared.loadSettings()
+    @Published var activeTab: HUDTab = .context
+    @Published var frontmostMode: FrontmostMode = .antigravity
+    @Published var themeMode: ThemeMode = ThemeMode(rawValue: UserDefaults.standard.string(forKey: "AIContextMeter.themeMode") ?? "auto") ?? .auto
+    @Published var systemIsDark: Bool = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+    @Published var quotaStatus: QuotaStatus = .idle
+    @Published var copiedAgyCmd: Bool = false
+    @Published var pinnedConversationId: String? = nil
+    @Published var previewModelId: String? = nil
+    @Published var isCollapsed: Bool = false
+    @Published var isPositionLocked: Bool = UserDefaults.standard.bool(forKey: "AIContextMeter.isPositionLocked")
+    @Published var isAlwaysOnTop: Bool = true
+    @Published var showCompare: Bool = false
+    @Published var showSessions: Bool = false
+    @Published var showSettings: Bool = false
+    @Published var vndInputText: String = "26200"
+    @Published var isFetchingRate: Bool = false
+    @Published var savedToast: Bool = false
+
+    var onMenuBarUpdate: ((ContextSnapshot?) -> Void)?
+    var onAlwaysOnTopChanged: ((Bool) -> Void)?
+    var onThemeModeChanged: ((ThemeMode) -> Void)?
+    var onHideRequested: (() -> Void)?
+    var onResizeNeeded: (() -> Void)?
+    var onRequestKeyFocus: (() -> Void)?
+
+    private var timer: Timer?
+    private var quotaTimer: Timer?
+    private var rateTimer: Timer?
+    private let bgQueue = DispatchQueue(label: "local.ai.context-meter.reader", qos: .userInitiated)
+    private let quotaQueue = DispatchQueue(label: "local.ai.context-meter.quota", qos: .utility)
+    private var isFetching = false
+    private var isFetchingQuota = false
+
+    init() {
+        vndInputText = String(Int(settings.usdToVnd))
+        refresh()
+        refreshQuota()
+        if settings.autoVndRate {
+            refreshExchangeRate(force: false)
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refresh()
+            }
+        }
+        quotaTimer = Timer.scheduledTimer(withTimeInterval: 180.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshQuota()
+            }
+        }
+        rateTimer = Timer.scheduledTimer(withTimeInterval: 21600.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshExchangeRate(force: false)
+            }
+        }
+    }
+
+    func refreshExchangeRate(force: Bool) {
+        if isFetchingRate { return }
+        if !force && !settings.autoVndRate { return }
+        isFetchingRate = true
+        DataReader.shared.fetchLiveUsdToVnd { [weak self] rate in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isFetchingRate = false
+                guard let rate = rate else { return }
+                self.settings.usdToVnd = rate
+                self.settings.autoVndRate = true
+                self.vndInputText = String(Int(rate))
+                DataReader.shared.saveSettings(self.settings)
+                self.refresh()
+            }
+        }
+    }
+
+    func refreshQuota() {
+        if isFetchingQuota { return }
+        isFetchingQuota = true
+        if case .idle = quotaStatus { quotaStatus = .loading }
+        quotaQueue.async { [weak self] in
+            let status = DataReader.shared.fetchAccountQuota()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isFetchingQuota = false
+                if self.quotaStatus != status {
+                    self.quotaStatus = status
+                    self.onResizeNeeded?()
+                }
+            }
+        }
+    }
+
+    func copyAgyInstallCommand() {
+        let cmd = "brew install --cask antigravity-cli"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        copiedAgyCmd = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.copiedAgyCmd = false
+        }
+    }
+
+    func refresh() {
+        if isFetching { return }
+        isFetching = true
+
+        let pinned = pinnedConversationId
+        let preview = previewModelId
+        let keepEditingSettings = showSettings
+        let currentSettings = settings
+        let mode = frontmostMode
+
+        bgQueue.async { [weak self] in
+            let freshSettings = keepEditingSettings ? currentSettings : DataReader.shared.loadSettings()
+            let snap: ContextSnapshot?
+            switch mode {
+            case .antigravity:
+                snap = DataReader.shared.buildAntigravitySnapshot(
+                    pinnedConversationId: pinned,
+                    previewModelId: preview,
+                    settings: freshSettings
+                )
+            case .claudeDesktop:
+                snap = DataReader.shared.buildClaudeDesktopSnapshot(
+                    pinnedConversationId: pinned,
+                    previewModelId: preview,
+                    settings: freshSettings
+                )
+            case .terminalOrEditor:
+                snap = DataReader.shared.buildTerminalAgentSnapshot(
+                    pinnedConversationId: pinned,
+                    previewModelId: preview,
+                    settings: freshSettings
+                )
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isFetching = false
+                if !keepEditingSettings && self.settings != freshSettings {
+                    self.settings = freshSettings
+                    self.vndInputText = String(Int(freshSettings.usdToVnd))
+                }
+                if self.snapshot != snap {
+                    let countChanged = self.snapshot?.sessionByModel.count != snap?.sessionByModel.count
+                        || self.snapshot?.mode != snap?.mode
+                    self.snapshot = snap
+                    self.onMenuBarUpdate?(snap)
+                    if countChanged {
+                        self.onResizeNeeded?()
+                    }
+                }
+            }
+        }
+    }
+
+    func saveVndRate() {
+        let cleaned = vndInputText.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
+        if let val = Double(cleaned), val > 0 {
+            settings.usdToVnd = val
+            settings.autoVndRate = false
+            DataReader.shared.saveSettings(settings)
+            savedToast = true
+            refresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.savedToast = false
+            }
+        }
+    }
+
+    func setClaudeContextWindow(_ win: Int) {
+        settings.claudeContextWindow = win
+        DataReader.shared.saveSettings(settings)
+        refresh()
+    }
+
+    func toggleCompareModel(_ id: String) {
+        previewModelId = (previewModelId == id) ? nil : id
+        refresh()
+    }
+
+    func resetSimulation() {
+        previewModelId = nil
+        refresh()
+    }
+
+    func toggleCollapse() {
+        isCollapsed.toggle()
+        onResizeNeeded?()
+    }
+
+    func setThemeMode(_ mode: ThemeMode) {
+        themeMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "AIContextMeter.themeMode")
+        onThemeModeChanged?(mode)
+    }
+
+    func syncSystemAppearance() {
+        systemIsDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+    }
+
+    func togglePositionLock() {
+        isPositionLocked.toggle()
+        UserDefaults.standard.set(isPositionLocked, forKey: "AIContextMeter.isPositionLocked")
+    }
+
+    func toggleAlwaysOnTop() {
+        isAlwaysOnTop.toggle()
+        onAlwaysOnTopChanged?(isAlwaysOnTop)
+    }
+}

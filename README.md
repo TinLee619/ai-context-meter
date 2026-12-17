@@ -1,0 +1,46 @@
+# AI Context Meter (macOS)
+
+A lightweight native SwiftUI/AppKit macOS Menu Bar & floating HUD that tracks **real-time Context Window usage** and **API cost (USD & VND)** across your local AI coding tools from a single unified app.
+
+## Features
+
+- **Single App, Auto-Switching by Active Window**
+  - **Antigravity**: Tracks the currently viewed conversation via `~/.gemini/antigravity/annotations` & `brain`, shows per-model **Orchestrator breakdown** (calls, token share, USD/VND), and syncs official 5h/Weekly quota via `agy usage --json`.
+  - **Claude Desktop**: Tracks the focused session via `claude-code-sessions` & `~/.claude/projects`, deduplicates streaming chunks by `message.id`, and accurately prices 5m/1h cache writes + cache reads + 200K/400K/1M context overrides.
+  - **Terminal & Editors** (`VS Code`, `Cursor`, `Windsurf`, `Terminal`, `iTerm2`, `Warp`, `Ghostty`, `Kitty`, `Alacritty`, `WezTerm`): Automatically surfaces the latest active session across **AGY CLI**, **Claude Code**, and **Codex CLI** (`~/.codex/sessions`).
+- **Linear / Raycast Pro HUD**
+  - Native Light/Dark auto-sync with macOS WindowServer shadow, draggable & pinnable (`📌`), collapsible capsule pill, underline tabs (`Context` / `Usage`), 28-tick token bar, 3-column actionable strip (`CACHE HIT`, `TRỐNG`, `HÔM NAY`), and instant hover descriptions.
+- **Retina Vector Menu Bar**
+  - Progress ring + tabular numbers with right-click density modes (`Full`, `Compact`, `Minimal`).
+- **Live USD → VND Exchange Rate**
+  - Auto-updates live market rates (with manual override support).
+
+## Requirements
+
+- macOS 13.0+
+- Xcode Command Line Tools (`swiftc`)
+- Optional for Antigravity official quota bars: `brew install --cask antigravity-cli`
+
+## Quick Install
+
+```bash
+git clone <your-repo-url> ai-context-meter
+cd ai-context-meter
+chmod +x scripts/*.sh
+./scripts/install.sh
+```
+
+`install.sh` compiles `AIContextMeter.app`, copies it to `~/Applications/AIContextMeter.app`, and registers a `LaunchAgent` (`~/Library/LaunchAgents/local.ai.context-meter.plist`) so it starts automatically on login.
+
+## Build Only
+
+```bash
+./scripts/build.sh
+open dist/AIContextMeter.app
+```
+
+## Uninstall
+
+```bash
+./scripts/uninstall.sh
+```

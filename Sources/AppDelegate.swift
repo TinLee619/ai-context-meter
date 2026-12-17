@@ -1,0 +1,586 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    enum MenuBarStyle: String {
+        case full = "full"
+        case compact = "compact"
+        case minimal = "minimal"
+    }
+
+    private var statusItem: NSStatusItem!
+    private var panel: FloatingHUDPanel!
+    private var hostingView: NSHostingView<HUDView>!
+    private let store = MeterStore()
+
+    private var onlyOverAIApps: Bool = UserDefaults.standard.object(forKey: "AIContextMeter.onlyOverAIApps") as? Bool ?? true
+    private var includeClaudeDesktop: Bool = UserDefaults.standard.object(forKey: "AIContextMeter.includeClaudeDesktop") as? Bool ?? true
+    private var includeTerminalAndEditor: Bool = UserDefaults.standard.object(forKey: "AIContextMeter.includeTerminalAndEditor") as? Bool ?? true
+    private var menuBarStyle: MenuBarStyle = MenuBarStyle(rawValue: UserDefaults.standard.string(forKey: "AIContextMeter.menuBarStyle") ?? "full") ?? .full
+    private var userHidPanel: Bool = false
+
+    private let posTopRightXKey = "AIContextMeter.topRightX"
+    private let posTopRightYKey = "AIContextMeter.topRightY"
+    private let menuBarStyleKey = "AIContextMeter.menuBarStyle"
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        setupMenuBar()
+        setupFloatingPanel()
+        observeActiveAppChanges()
+        observeSystemThemeChanges()
+
+        store.onMenuBarUpdate = { [weak self] snap in
+            self?.updateMenuBarTitle(snap)
+        }
+        store.onAlwaysOnTopChanged = { [weak self] onTop in
+            self?.panel.level = onTop ? .floating : .normal
+        }
+        store.onThemeModeChanged = { [weak self] mode in
+            self?.applyPanelAppearance(mode)
+        }
+        store.onHideRequested = { [weak self] in
+            self?.userHidPanel = true
+            self?.panel.orderOut(nil)
+        }
+        store.onResizeNeeded = { [weak self] in
+            DispatchQueue.main.async {
+                self?.fitPanelToContent(preserveTopRight: true)
+            }
+        }
+        store.onRequestKeyFocus = { [weak self] in
+            guard let self = self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.panel.makeKeyAndOrderFront(nil)
+        }
+
+        applyPanelAppearance(store.themeMode)
+        updateMenuBarTitle(store.snapshot)
+        syncPanelVisibilityForFrontmostApp()
+    }
+
+    private func applyPanelAppearance(_ mode: ThemeMode) {
+        switch mode {
+        case .auto: panel.appearance = nil
+        case .light: panel.appearance = NSAppearance(named: .aqua)
+        case .dark: panel.appearance = NSAppearance(named: .darkAqua)
+        }
+        panel.invalidateShadow()
+    }
+
+    private func observeSystemThemeChanges() {
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleSystemThemeChanged(_:)),
+            name: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil
+        )
+    }
+
+    @objc private func handleSystemThemeChanged(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.store.syncSystemAppearance()
+            self.applyPanelAppearance(self.store.themeMode)
+            self.updateMenuBarTitle(self.store.snapshot)
+        }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard let panel = panel, panel.isVisible else { return }
+        let f = panel.frame
+        UserDefaults.standard.set(Double(f.maxX), forKey: posTopRightXKey)
+        UserDefaults.standard.set(Double(f.maxY), forKey: posTopRightYKey)
+    }
+
+    // MARK: - Active App Scoping & Auto-Switching
+
+    private func isSelfApp(_ app: NSRunningApplication?) -> Bool {
+        guard let app = app else { return false }
+        return (app.bundleIdentifier ?? "").lowercased() == "local.ai.context-meter"
+    }
+
+    private func isAntigravityApp(_ app: NSRunningApplication?) -> Bool {
+        guard let app = app else { return false }
+        let bid = (app.bundleIdentifier ?? "").lowercased()
+        let name = (app.localizedName ?? "").lowercased()
+        if bid.hasPrefix("com.google.antigravity") { return true }
+        if name.contains("antigravity") { return true }
+        return false
+    }
+
+    private func isClaudeDesktopApp(_ app: NSRunningApplication?) -> Bool {
+        guard let app = app else { return false }
+        let bid = (app.bundleIdentifier ?? "").lowercased()
+        let name = (app.localizedName ?? "").lowercased()
+        if bid.hasPrefix("com.anthropic.claude") { return true }
+        if name == "claude" { return true }
+        return false
+    }
+
+    private func isTerminalOrEditor(_ app: NSRunningApplication?) -> Bool {
+        guard let app = app else { return false }
+        let bid = (app.bundleIdentifier ?? "").lowercased()
+        let name = (app.localizedName ?? "").lowercased()
+        let bundleIds: Set<String> = [
+            "com.microsoft.vscode",
+            "com.microsoft.vscodeinsiders",
+            "com.vscodium",
+            "com.todesktop.230313mzl4w4u92",
+            "com.exafunction.windsurf",
+            "com.apple.terminal",
+            "com.googlecode.iterm2",
+            "dev.warp.warp-stable",
+            "com.mitchellh.ghostty",
+            "net.kovidgoyal.kitty",
+            "org.alacritty",
+            "com.github.wez.wezterm",
+        ]
+        if bundleIds.contains(bid) { return true }
+        if name.contains("visual studio code") || name == "code" || name == "cursor" || name == "windsurf" || name == "terminal" || name == "iterm2" {
+            return true
+        }
+        return false
+    }
+
+    private func observeActiveAppChanges() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(self, selector: #selector(handleWorkspaceChange(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleWorkspaceChange(_:)), name: NSWorkspace.didHideApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleWorkspaceChange(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+    }
+
+    @objc private func handleWorkspaceChange(_ notification: Notification) {
+        syncPanelVisibilityForFrontmostApp()
+    }
+
+    private func syncPanelVisibilityForFrontmostApp() {
+        if userHidPanel {
+            panel.orderOut(nil)
+            return
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        if isSelfApp(front) {
+            showPanel()
+            return
+        }
+        if isAntigravityApp(front) {
+            if store.frontmostMode != .antigravity {
+                store.frontmostMode = .antigravity
+                store.pinnedConversationId = nil
+                store.refresh()
+                store.refreshQuota()
+            }
+            showPanel()
+            return
+        }
+        if includeClaudeDesktop && isClaudeDesktopApp(front) {
+            if store.frontmostMode != .claudeDesktop {
+                store.frontmostMode = .claudeDesktop
+                store.pinnedConversationId = nil
+                store.refresh()
+            }
+            showPanel()
+            return
+        }
+        if includeTerminalAndEditor && isTerminalOrEditor(front) {
+            if store.frontmostMode != .terminalOrEditor {
+                store.frontmostMode = .terminalOrEditor
+                store.pinnedConversationId = nil
+                store.refresh()
+            }
+            showPanel()
+            return
+        }
+        if !onlyOverAIApps {
+            showPanel()
+            return
+        }
+        panel.orderOut(nil)
+    }
+
+    // MARK: - Retina Vector Menu Bar
+
+    private func makeMenuBarRingImage(percent: Double?, isClaude: Bool) -> NSImage {
+        let size = NSSize(width: 15, height: 15)
+        let appearance = statusItem?.button?.effectiveAppearance
+        let img = NSImage(size: size, flipped: false) { _ in
+            let drawWork = {
+                let center = NSPoint(x: 7.5, y: 7.5)
+                let radius: CGFloat = 5.4
+                let lineWidth: CGFloat = 1.9
+
+                let levelColor: NSColor
+                if let pct = percent {
+                    if pct >= 80 {
+                        levelColor = NSColor(srgbRed: 0.93, green: 0.29, blue: 0.29, alpha: 1.0)
+                    } else if pct >= 55 {
+                        levelColor = NSColor(srgbRed: 0.94, green: 0.60, blue: 0.14, alpha: 1.0)
+                    } else if isClaude {
+                        levelColor = NSColor(srgbRed: 0.85, green: 0.45, blue: 0.29, alpha: 1.0)
+                    } else {
+                        levelColor = NSColor(srgbRed: 0.12, green: 0.75, blue: 0.49, alpha: 1.0)
+                    }
+                } else {
+                    levelColor = NSColor.secondaryLabelColor
+                }
+
+                let trackPath = NSBezierPath()
+                trackPath.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360, clockwise: false)
+                trackPath.lineWidth = lineWidth
+                NSColor.labelColor.withAlphaComponent(0.24).setStroke()
+                trackPath.stroke()
+
+                if let pct = percent {
+                    let p = max(0.0, min(100.0, pct))
+                    if p > 0 {
+                        let sweep = max(10.0, CGFloat(p / 100.0) * 360.0)
+                        let arcPath = NSBezierPath()
+                        arcPath.appendArc(
+                            withCenter: center,
+                            radius: radius,
+                            startAngle: 90,
+                            endAngle: 90 - sweep,
+                            clockwise: true
+                        )
+                        arcPath.lineWidth = lineWidth
+                        arcPath.lineCapStyle = .round
+                        levelColor.setStroke()
+                        arcPath.stroke()
+                    }
+                }
+
+                let dotRadius: CGFloat = 1.3
+                let dotRect = NSRect(
+                    x: center.x - dotRadius,
+                    y: center.y - dotRadius,
+                    width: dotRadius * 2,
+                    height: dotRadius * 2
+                )
+                let dotPath = NSBezierPath(ovalIn: dotRect)
+                levelColor.setFill()
+                dotPath.fill()
+            }
+
+            if let app = appearance {
+                app.performAsCurrentDrawingAppearance(drawWork)
+            } else {
+                drawWork()
+            }
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
+
+    private func setupMenuBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let btn = statusItem.button {
+            btn.imagePosition = .imageLeading
+            btn.imageHugsTitle = true
+            btn.image = makeMenuBarRingImage(percent: nil, isClaude: false)
+            btn.target = self
+            btn.action = #selector(handleStatusBarClick(_:))
+            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            btn.attributedTitle = NSAttributedString(
+                string: " Context",
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
+                    .foregroundColor: NSColor.labelColor,
+                ]
+            )
+        }
+    }
+
+    private func updateMenuBarTitle(_ snap: ContextSnapshot?) {
+        guard let btn = statusItem?.button else { return }
+        let isClaude = (snap?.mode == .claudeDesktop) || (snap?.sourceLabel == "Claude Code")
+        btn.image = makeMenuBarRingImage(percent: snap?.contextPercent, isClaude: isClaude)
+
+        guard let s = snap else {
+            btn.attributedTitle = NSAttributedString(
+                string: " Context",
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
+                    .foregroundColor: NSColor.labelColor,
+                ]
+            )
+            btn.toolTip = "AI Context Meter"
+            return
+        }
+
+        let pctStr = s.contextPercent < 10
+            ? String(format: "%.1f%%", s.contextPercent)
+            : String(format: "%.0f%%", s.contextPercent)
+
+        let attr = NSMutableAttributedString(
+            string: " \(pctStr)",
+            attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+            ]
+        )
+        let sepAttr: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: NSColor.tertiaryLabelColor,
+        ]
+
+        switch menuBarStyle {
+        case .minimal:
+            break
+        case .compact:
+            attr.append(NSAttributedString(string: " · ", attributes: sepAttr))
+            attr.append(NSAttributedString(
+                string: Fmt.usd(s.totalUsd),
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
+                    .foregroundColor: NSColor.labelColor,
+                ]
+            ))
+        case .full:
+            attr.append(NSAttributedString(string: " · ", attributes: sepAttr))
+            attr.append(NSAttributedString(
+                string: Fmt.usd(s.totalUsd),
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
+                    .foregroundColor: NSColor.labelColor,
+                ]
+            ))
+            attr.append(NSAttributedString(string: " · ", attributes: sepAttr))
+            attr.append(NSAttributedString(
+                string: Fmt.vnd(s.totalUsd * s.usdToVnd, compact: true),
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]
+            ))
+        }
+
+        btn.attributedTitle = attr
+        btn.toolTip = "\(s.sourceLabel) · Context \(pctStr) (\(Fmt.tokens(s.currentContextTokens))/\(Fmt.tokens(s.contextWindow))) · \(Fmt.usd(s.totalUsd)) (\(Fmt.vnd(s.totalUsd * s.usdToVnd)))"
+    }
+
+    // MARK: - Panel Sizing & Positioning
+
+    private func setupFloatingPanel() {
+        hostingView = NSHostingView(rootView: HUDView(store: store))
+        panel = FloatingHUDPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 292, height: 340),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.delegate = self
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isMovableByWindowBackground = false
+        panel.contentView = hostingView
+
+        fitPanelToContent(preserveTopRight: false)
+        restoreOrPositionTopRight()
+    }
+
+    private func ensurePanelOnVisibleScreen() {
+        let f = panel.frame
+        let center = NSPoint(x: f.midX, y: f.midY)
+        if NSScreen.screens.contains(where: { $0.visibleFrame.contains(center) }) {
+            return
+        }
+        positionTopRight()
+    }
+
+    private func restoreOrPositionTopRight() {
+        let savedX = UserDefaults.standard.object(forKey: posTopRightXKey) as? Double
+        let savedY = UserDefaults.standard.object(forKey: posTopRightYKey) as? Double
+        if let rx = savedX, let ry = savedY {
+            let size = panel.frame.size
+            let targetPoint = NSPoint(x: CGFloat(rx) - size.width / 2, y: CGFloat(ry) - size.height / 2)
+            let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(targetPoint) }) ?? NSScreen.main ?? NSScreen.screens.first
+            if let screen = targetScreen {
+                let vf = screen.visibleFrame
+                let x = min(max(vf.minX - 10, CGFloat(rx) - size.width), vf.maxX - size.width + 10)
+                let y = min(max(vf.minY - 10, CGFloat(ry) - size.height), vf.maxY - size.height + 10)
+                panel.setFrameOrigin(NSPoint(x: x, y: y))
+                return
+            }
+        }
+        positionTopRight()
+    }
+
+    private func positionTopRight() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let vf = screen.visibleFrame
+        let size = panel.frame.size
+        let x = vf.maxX - size.width - 2
+        let y = vf.maxY - size.height - 2
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
+    }
+
+    private func fitPanelToContent(preserveTopRight: Bool) {
+        hostingView.layoutSubtreeIfNeeded()
+        let oldFrame = panel.frame
+        let fitting = hostingView.fittingSize
+        let newSize = NSSize(width: max(180, fitting.width), height: max(40, fitting.height))
+        if abs(newSize.width - oldFrame.width) < 1.0 && abs(newSize.height - oldFrame.height) < 1.0 {
+            return
+        }
+        if preserveTopRight {
+            let newX = oldFrame.maxX - newSize.width
+            let newY = oldFrame.maxY - newSize.height
+            panel.setFrame(NSRect(x: newX, y: newY, width: newSize.width, height: newSize.height), display: true)
+        } else {
+            panel.setContentSize(newSize)
+        }
+        panel.invalidateShadow()
+    }
+
+    private func showPanel() {
+        fitPanelToContent(preserveTopRight: true)
+        ensurePanelOnVisibleScreen()
+        panel.level = store.isAlwaysOnTop ? .floating : .normal
+        panel.orderFrontRegardless()
+    }
+
+    // MARK: - Right-Click Menu
+
+    @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp {
+            let menu = NSMenu()
+            menu.addItem(withTitle: panel.isVisible ? "Ẩn hộp nổi" : "Hiện hộp nổi", action: #selector(togglePanel), keyEquivalent: "")
+            menu.addItem(withTitle: store.isCollapsed ? "Mở rộng chi tiết" : "Thu gọn thành 1 dòng", action: #selector(toggleMiniMode), keyEquivalent: "")
+            menu.addItem(.separator())
+
+            let aiOnlyItem = NSMenuItem(title: "Chỉ hiện trên AI Apps", action: #selector(toggleOnlyAIApps), keyEquivalent: "")
+            aiOnlyItem.state = onlyOverAIApps ? .on : .off
+            menu.addItem(aiOnlyItem)
+
+            let claudeItem = NSMenuItem(title: "Theo dõi Claude Desktop", action: #selector(toggleIncludeClaude), keyEquivalent: "")
+            claudeItem.state = includeClaudeDesktop ? .on : .off
+            menu.addItem(claudeItem)
+
+            let termItem = NSMenuItem(title: "Theo dõi Terminal & VS Code", action: #selector(toggleIncludeTerminalAndEditor), keyEquivalent: "")
+            termItem.state = includeTerminalAndEditor ? .on : .off
+            menu.addItem(termItem)
+
+            let lockItem = NSMenuItem(title: "Khóa vị trí hộp nổi", action: #selector(toggleLock), keyEquivalent: "")
+            lockItem.state = store.isPositionLocked ? .on : .off
+            menu.addItem(lockItem)
+
+            let themeMenu = NSMenu()
+            let autoItem = NSMenuItem(title: "Tự động theo hệ thống", action: #selector(selectThemeAuto), keyEquivalent: "")
+            autoItem.state = store.themeMode == .auto ? .on : .off
+            themeMenu.addItem(autoItem)
+            let lightItem = NSMenuItem(title: "Sáng (Light)", action: #selector(selectThemeLight), keyEquivalent: "")
+            lightItem.state = store.themeMode == .light ? .on : .off
+            themeMenu.addItem(lightItem)
+            let darkItem = NSMenuItem(title: "Tối (Dark)", action: #selector(selectThemeDark), keyEquivalent: "")
+            darkItem.state = store.themeMode == .dark ? .on : .off
+            themeMenu.addItem(darkItem)
+            let themeParent = NSMenuItem(title: "Giao diện", action: nil, keyEquivalent: "")
+            themeParent.submenu = themeMenu
+            menu.addItem(themeParent)
+
+            let barMenu = NSMenu()
+            let fullBarItem = NSMenuItem(title: "Đầy đủ (% · USD · VND)", action: #selector(selectMenuBarFull), keyEquivalent: "")
+            fullBarItem.state = menuBarStyle == .full ? .on : .off
+            barMenu.addItem(fullBarItem)
+            let compactBarItem = NSMenuItem(title: "Gọn (% · USD)", action: #selector(selectMenuBarCompact), keyEquivalent: "")
+            compactBarItem.state = menuBarStyle == .compact ? .on : .off
+            barMenu.addItem(compactBarItem)
+            let minimalBarItem = NSMenuItem(title: "Tối giản (%)", action: #selector(selectMenuBarMinimal), keyEquivalent: "")
+            minimalBarItem.state = menuBarStyle == .minimal ? .on : .off
+            barMenu.addItem(minimalBarItem)
+            let barParent = NSMenuItem(title: "Hiển thị Menu Bar", action: nil, keyEquivalent: "")
+            barParent.submenu = barMenu
+            menu.addItem(barParent)
+
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Đặt lại vị trí góc trên phải", action: #selector(resetPosition), keyEquivalent: "")
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Thoát AI Context Meter", action: #selector(quitApp), keyEquivalent: "q")
+            statusItem.menu = menu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+        } else {
+            togglePanel()
+        }
+    }
+
+    @objc private func togglePanel() {
+        if panel.isVisible {
+            userHidPanel = true
+            panel.orderOut(nil)
+        } else {
+            userHidPanel = false
+            store.refresh()
+            showPanel()
+        }
+    }
+
+    @objc private func toggleOnlyAIApps() {
+        onlyOverAIApps.toggle()
+        UserDefaults.standard.set(onlyOverAIApps, forKey: "AIContextMeter.onlyOverAIApps")
+        syncPanelVisibilityForFrontmostApp()
+    }
+
+    @objc private func toggleIncludeClaude() {
+        includeClaudeDesktop.toggle()
+        UserDefaults.standard.set(includeClaudeDesktop, forKey: "AIContextMeter.includeClaudeDesktop")
+        syncPanelVisibilityForFrontmostApp()
+    }
+
+    @objc private func toggleIncludeTerminalAndEditor() {
+        includeTerminalAndEditor.toggle()
+        UserDefaults.standard.set(includeTerminalAndEditor, forKey: "AIContextMeter.includeTerminalAndEditor")
+        syncPanelVisibilityForFrontmostApp()
+    }
+
+    @objc private func toggleMiniMode() {
+        store.toggleCollapse()
+        userHidPanel = false
+        syncPanelVisibilityForFrontmostApp()
+    }
+
+    @objc private func toggleLock() { store.togglePositionLock() }
+    @objc private func selectThemeAuto() { store.setThemeMode(.auto) }
+    @objc private func selectThemeLight() { store.setThemeMode(.light) }
+    @objc private func selectThemeDark() { store.setThemeMode(.dark) }
+
+    @objc private func selectMenuBarFull() {
+        menuBarStyle = .full
+        UserDefaults.standard.set(menuBarStyle.rawValue, forKey: menuBarStyleKey)
+        updateMenuBarTitle(store.snapshot)
+    }
+
+    @objc private func selectMenuBarCompact() {
+        menuBarStyle = .compact
+        UserDefaults.standard.set(menuBarStyle.rawValue, forKey: menuBarStyleKey)
+        updateMenuBarTitle(store.snapshot)
+    }
+
+    @objc private func selectMenuBarMinimal() {
+        menuBarStyle = .minimal
+        UserDefaults.standard.set(menuBarStyle.rawValue, forKey: menuBarStyleKey)
+        updateMenuBarTitle(store.snapshot)
+    }
+
+    @objc private func resetPosition() {
+        UserDefaults.standard.removeObject(forKey: posTopRightXKey)
+        UserDefaults.standard.removeObject(forKey: posTopRightYKey)
+        userHidPanel = false
+        fitPanelToContent(preserveTopRight: false)
+        positionTopRight()
+        syncPanelVisibilityForFrontmostApp()
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+}

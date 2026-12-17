@@ -1,0 +1,1349 @@
+import SwiftUI
+
+// MARK: - Unified Linear / Raycast Pro HUD
+
+struct HUDView: View {
+    @ObservedObject var store: MeterStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isDark: Bool {
+        switch store.themeMode {
+        case .dark: return true
+        case .light: return false
+        case .auto: return store.systemIsDark || colorScheme == .dark
+        }
+    }
+
+    private var isClaudeActive: Bool {
+        if let s = store.snapshot {
+            return s.mode == .claudeDesktop || s.sourceLabel == "Claude" || s.sourceLabel == "Claude Code"
+        }
+        return store.frontmostMode == .claudeDesktop
+    }
+
+    private var panelBg: Color {
+        isDark ? Color(red: 0.075, green: 0.080, blue: 0.092) : Color(red: 0.985, green: 0.986, blue: 0.992)
+    }
+
+    private var surfaceBg: Color {
+        isDark ? Color(red: 0.115, green: 0.122, blue: 0.140) : Color(red: 0.942, green: 0.946, blue: 0.958)
+    }
+
+    private var footerBg: Color {
+        isDark ? Color(red: 0.095, green: 0.100, blue: 0.116) : Color(red: 0.956, green: 0.960, blue: 0.970)
+    }
+
+    private var activeTabBg: Color {
+        isDark ? Color(red: 0.180, green: 0.190, blue: 0.218) : Color.white
+    }
+
+    private var borderOuter: Color {
+        isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.12)
+    }
+
+    private var topHighlight: Color {
+        isDark ? Color.white.opacity(0.16) : Color.white.opacity(0.90)
+    }
+
+    private var hairlineColor: Color {
+        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.075)
+    }
+
+    private var vndGreen: Color {
+        isDark ? Color(red: 0.20, green: 0.85, blue: 0.58) : Color(red: 0.04, green: 0.56, blue: 0.36)
+    }
+
+    private var accentBlue: Color {
+        Color(red: 0.23, green: 0.51, blue: 0.96)
+    }
+
+    private var claudeAccent: Color {
+        isDark ? Color(red: 0.89, green: 0.52, blue: 0.36) : Color(red: 0.82, green: 0.42, blue: 0.26)
+    }
+
+    private var activeAccent: Color {
+        isClaudeActive ? claudeAccent : accentBlue
+    }
+
+    var body: some View {
+        let radius: CGFloat = store.isCollapsed ? 16 : 12
+        Group {
+            if store.isCollapsed {
+                collapsedPill
+            } else {
+                expandedCard
+            }
+        }
+        .background(panelBg)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(borderOuter, lineWidth: 0.5)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [topHighlight, .clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    ),
+                    lineWidth: 0.5
+                )
+        )
+        .preferredColorScheme(store.themeMode == .auto ? (store.systemIsDark ? .dark : .light) : store.themeMode.swiftUIScheme)
+    }
+
+    private func levelColor(_ pct: Double) -> Color {
+        if pct >= 80 { return Color(red: 0.93, green: 0.29, blue: 0.29) }
+        if pct >= 55 { return Color(red: 0.94, green: 0.60, blue: 0.14) }
+        return Color(red: 0.12, green: 0.75, blue: 0.49)
+    }
+
+    private func quotaColor(_ remainingPct: Double) -> Color {
+        if remainingPct <= 20 { return Color(red: 0.93, green: 0.29, blue: 0.29) }
+        if remainingPct <= 45 { return Color(red: 0.94, green: 0.60, blue: 0.14) }
+        return Color(red: 0.12, green: 0.75, blue: 0.49)
+    }
+
+    private func sourceShortBadge(_ label: String) -> String {
+        let lower = label.lowercased()
+        if lower.contains("claude") { return "CLAUDE" }
+        if lower.contains("codex") { return "CODEX" }
+        if lower.contains("cli") { return "CLI" }
+        return "AGY"
+    }
+
+    private func modelAccentColor(_ id: String, index: Int) -> Color {
+        let lower = id.lowercased()
+        if lower.contains("neon") { return Color(red: 0.39, green: 0.40, blue: 0.95) }
+        if lower.contains("hydrogen") { return Color(red: 0.22, green: 0.74, blue: 0.97) }
+        if lower.contains("carbon") || lower.contains("argon") { return Color(red: 0.96, green: 0.62, blue: 0.04) }
+        if lower.contains("opus") { return claudeAccent }
+        if lower.contains("sonnet") { return Color(red: 0.55, green: 0.36, blue: 0.96) }
+        if lower.contains("haiku") || lower.contains("flash") { return Color(red: 0.06, green: 0.73, blue: 0.51) }
+        if lower.contains("gpt") || lower.contains("codex") { return Color(red: 0.66, green: 0.33, blue: 0.97) }
+        let palette: [Color] = [
+            activeAccent,
+            Color(red: 0.22, green: 0.74, blue: 0.97),
+            Color(red: 0.06, green: 0.73, blue: 0.51),
+            Color(red: 0.96, green: 0.62, blue: 0.04),
+            Color(red: 0.55, green: 0.36, blue: 0.96),
+        ]
+        return palette[index % palette.count]
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(hairlineColor)
+            .frame(height: 0.5)
+    }
+
+    // MARK: Matte Mini Pill
+
+    private var collapsedPill: some View {
+        let dotColor = levelColor(store.snapshot?.contextPercent ?? 0)
+        return HStack(spacing: 7) {
+            ZStack {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6, height: 6)
+
+                    if let s = store.snapshot {
+                        Text("\(String(format: s.contextPercent < 10 ? "%.1f" : "%.0f", s.contextPercent))%")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(dotColor)
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        HStack(spacing: 4) {
+                            Text(Fmt.usd(s.totalUsd))
+                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                            Text("·")
+                                .foregroundStyle(.tertiary)
+                            Text(Fmt.vnd(s.totalUsd * s.usdToVnd, compact: true))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(vndGreen)
+                        }
+                        if s.sessionByModel.count > 1 {
+                            Text("\(s.sessionByModel.count)m")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(activeAccent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(activeAccent.opacity(isDark ? 0.16 : 0.11))
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                    } else {
+                        Text("AI Context Meter")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                }
+                WindowDragArea(isLocked: store.isPositionLocked, onDoubleClick: { store.toggleCollapse() })
+            }
+
+            Button(action: { store.toggleCollapse() }) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Mở rộng bảng Context")
+        }
+        .padding(.leading, 11)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .fixedSize()
+    }
+
+    // MARK: Expanded Linear / Raycast Pro HUD
+
+    private var expandedCard: some View {
+        let dotColor = levelColor(store.snapshot?.contextPercent ?? 0)
+        return VStack(alignment: .leading, spacing: 0) {
+            // Row 1: Clean Title Strip
+            HStack(spacing: 6) {
+                ZStack(alignment: .leading) {
+                    HStack(spacing: 6.5) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 6, height: 6)
+
+                        Text(store.snapshot?.title ?? "AI Context Meter")
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 4)
+                    }
+                    WindowDragArea(isLocked: store.isPositionLocked, onDoubleClick: { store.toggleCollapse() })
+                }
+                .frame(height: 19)
+
+                HStack(spacing: 2) {
+                    if store.snapshot?.isSimulating == true {
+                        Button(action: { store.resetSimulation() }) {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(activeAccent)
+                                .frame(width: 17, height: 17)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .hudTooltip(
+                            title: "Thoát mô phỏng",
+                            detail: "Quay lại tính giá theo model thực tế.",
+                            alignTop: false,
+                            activeTip: $store.activeTip
+                        )
+                    }
+
+                    Button(action: { store.togglePositionLock() }) {
+                        Image(systemName: store.isPositionLocked ? "pin.fill" : "pin")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(store.isPositionLocked ? activeAccent : .secondary)
+                            .frame(width: 17, height: 17)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .hudTooltip(
+                        title: store.isPositionLocked ? "Đã ghim vị trí" : "Khóa vị trí",
+                        detail: store.isPositionLocked ? "Bấm để mở khóa kéo thả." : "Cố định vị trí hộp nổi.",
+                        alignTop: false,
+                        activeTip: $store.activeTip
+                    )
+
+                    Button(action: {
+                        store.activeTip = nil
+                        store.toggleCollapse()
+                    }) {
+                        Image(systemName: "minus")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 17, height: 17)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .hudTooltip(
+                        title: "Thu gọn",
+                        detail: "Thu thành thanh capsule 1 dòng.",
+                        alignTop: false,
+                        activeTip: $store.activeTip
+                    )
+
+                    Button(action: {
+                        store.activeTip = nil
+                        store.onHideRequested?()
+                    }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 17, height: 17)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .hudTooltip(
+                        title: "Ẩn lên Menu Bar",
+                        detail: "Bấm icon trên Menu Bar để mở lại.",
+                        alignTop: false,
+                        activeTip: $store.activeTip
+                    )
+                }
+            }
+            .padding(.horizontal, 13)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            if let s = store.snapshot {
+                // Row 2: Linear-style Underline Tab Strip + Compact Source Badge
+                VStack(spacing: 0) {
+                    HStack(alignment: .center, spacing: 14) {
+                        ForEach(HUDTab.allCases, id: \.self) { tab in
+                            Button(action: {
+                                store.activeTab = tab
+                                if tab == .usage && s.mode == .antigravity { store.refreshQuota() }
+                            }) {
+                                VStack(spacing: 5) {
+                                    Text(tab.rawValue)
+                                        .font(.system(size: 11, weight: store.activeTab == tab ? .semibold : .medium))
+                                        .foregroundStyle(store.activeTab == tab ? Color.primary : Color.secondary)
+                                    Rectangle()
+                                        .fill(store.activeTab == tab ? activeAccent : Color.clear)
+                                        .frame(height: 1.5)
+                                        .clipShape(Capsule())
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Spacer()
+
+                        Text(sourceShortBadge(s.sourceLabel))
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .tracking(0.5)
+                            .foregroundStyle(isClaudeActive ? claudeAccent : .secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(surfaceBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .stroke(hairlineColor, lineWidth: 0.5)
+                            )
+                            .padding(.bottom, 4)
+                            .hudTooltip(
+                                title: "Nguồn: \(s.sourceLabel)",
+                                detail: "Tự bắt phiên theo app đang mở (Antigravity / Claude / Terminal / VS Code).",
+                                alignTop: false,
+                                activeTip: $store.activeTip
+                            )
+                    }
+                    .padding(.horizontal, 13)
+
+                    hairline
+                }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    if store.activeTab == .usage {
+                        usageTabContent(s)
+                    } else {
+                        contextTabContent(s)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.top, 10)
+                .padding(.bottom, 10)
+
+                pinnedFooter(s)
+            } else {
+                Text("Chưa có dữ liệu phiên chat từ app đang mở.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+            }
+        }
+        .overlay(
+            AlwaysActiveHoverOverlay { hovering in
+                if !hovering {
+                    DispatchQueue.main.async {
+                        store.activeTip = nil
+                    }
+                }
+            }
+        )
+        .overlay(alignment: (store.activeTip?.alignTop == true) ? .top : .bottom) {
+            if let tip = store.activeTip {
+                tooltipBanner(tip)
+                    .padding(.horizontal, 12)
+                    .padding(tip.alignTop ? .top : .bottom, tip.alignTop ? 56 : 34)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: store.activeTip)
+        .frame(width: 292)
+        .onChange(of: store.activeTab) {
+            store.activeTip = nil
+            store.onResizeNeeded?()
+        }
+        .onChange(of: store.isCollapsed) { store.activeTip = nil }
+        .onChange(of: store.showCompare) { store.onResizeNeeded?() }
+        .onChange(of: store.showSessions) { store.onResizeNeeded?() }
+        .onChange(of: store.showSettings) { store.onResizeNeeded?() }
+    }
+
+    private func tooltipBanner(_ tip: HoverTip) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            RoundedRectangle(cornerRadius: 1)
+                .fill(activeAccent)
+                .frame(width: 2)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(tip.title)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text(tip.detail)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5.5)
+        .frame(maxWidth: 215, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(isDark ? Color(red: 0.135, green: 0.143, blue: 0.168) : Color.white)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.12), lineWidth: 0.5)
+        )
+        .shadow(color: Color.black.opacity(isDark ? 0.32 : 0.12), radius: 6, x: 0, y: 2)
+    }
+
+    // MARK: Context Tab Content
+
+    @ViewBuilder
+    private func contextTabContent(_ s: ContextSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Hero Telemetry Row
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CONTEXT")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .tracking(0.8)
+                            .foregroundStyle(.tertiary)
+                        Text("\(String(format: s.contextPercent < 10 ? "%.1f" : "%.0f", s.contextPercent))%")
+                            .font(.system(size: 22, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(levelColor(s.contextPercent))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Text("\(Fmt.tokens(s.currentContextTokens)) / \(Fmt.tokens(s.contextWindow))")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .hudTooltip(
+                        title: "Ngữ cảnh (Context)",
+                        detail: "\(Fmt.tokens(s.currentContextTokens)) / \(Fmt.tokens(s.contextWindow)) · Compact khi gần 80–100%.",
+                        alignTop: false,
+                        activeTip: $store.activeTip
+                    )
+
+                    Spacer(minLength: 8)
+
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(s.isSimulating ? "SIMULATED" : "SESSION COST")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .tracking(0.8)
+                            .foregroundStyle(s.isSimulating ? activeAccent : Color.secondary.opacity(0.65))
+                        Text(Fmt.usd(s.totalUsd))
+                            .font(.system(size: 19, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Text(Fmt.vnd(s.totalUsd * s.usdToVnd))
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(vndGreen)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .hudTooltip(
+                        title: s.isSimulating ? "Chi phí giả lập" : "Chi phí phiên (API)",
+                        detail: s.cacheWriteUsd > 0
+                            ? "In \(Fmt.usd(s.inputUsd)) · CW \(Fmt.usd(s.cacheWriteUsd)) · CR \(Fmt.usd(s.cacheUsd)) · Out \(Fmt.usd(s.outputUsd))."
+                            : "In \(Fmt.usd(s.inputUsd)) · Cache \(Fmt.usd(s.cacheUsd)) · Out \(Fmt.usd(s.outputUsd)).",
+                        alignTop: false,
+                        activeTip: $store.activeTip
+                    )
+                }
+
+                precisionTickBar(s)
+                    .hudTooltip(
+                        title: "Phân bổ lượt gần nhất",
+                        detail: s.lastCacheWriteTokens > 0
+                            ? "Xanh: Input (\(Fmt.tokens(s.lastInputTokens))) · Cam: CW (\(Fmt.tokens(s.lastCacheWriteTokens))) · Lá: CR (\(Fmt.tokens(s.lastCacheTokens))) · Tím: Out (\(Fmt.tokens(s.lastOutputTokens)))."
+                            : "Xanh dương: Input (\(Fmt.tokens(s.lastInputTokens))) · Lá: Cache (\(Fmt.tokens(s.lastCacheTokens))) · Tím: Out (\(Fmt.tokens(s.lastOutputTokens))).",
+                        alignTop: false,
+                        activeTip: $store.activeTip
+                    )
+
+                HStack(spacing: 4) {
+                    Text("Next ~\(Fmt.usd(s.oneTurnCachedUsd))")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .hudTooltip(
+                            title: "Ước tính lượt kế tiếp",
+                            detail: "Có Cache: ~\(Fmt.usd(s.oneTurnCachedUsd)) · Không Cache: ~\(Fmt.usd(s.oneTurnUncachedUsd)).",
+                            alignTop: false,
+                            activeTip: $store.activeTip
+                        )
+                    Spacer(minLength: 4)
+                    Text("Output \(Fmt.tokens(s.totalOutputTokens))")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .hudTooltip(
+                            title: "Tổng Output phiên",
+                            detail: "\(Fmt.tokens(s.totalOutputTokens)) tokens · \(Fmt.usd(s.outputUsd)) (\(Fmt.vnd(s.outputUsd * s.usdToVnd, compact: true))).",
+                            alignTop: false,
+                            activeTip: $store.activeTip
+                        )
+                }
+            }
+
+            if !s.sessionByModel.isEmpty {
+                hairline
+                modelBreakdownSection(s)
+            }
+
+            telemetryStrip(s)
+
+            hairline
+
+            // Clean Disclosures
+            VStack(alignment: .leading, spacing: 6) {
+                disclosureRow(
+                    title: "So sánh model",
+                    badge: store.previewModelId != nil ? "Mô phỏng" : "\(s.comparisons.count)",
+                    isOpen: $store.showCompare
+                )
+                .hudTooltip(
+                    title: "So sánh chi phí giữa các model",
+                    detail: "Ước tính nếu chạy phiên này bằng model khác. Bấm để mô phỏng thử.",
+                    alignTop: true,
+                    activeTip: $store.activeTip
+                )
+
+                if store.showCompare {
+                    VStack(spacing: 2.5) {
+                        ForEach(s.comparisons) { c in
+                            Button(action: { store.toggleCompareModel(c.id) }) {
+                                HStack(spacing: 6) {
+                                    Text(c.label)
+                                        .font(.system(size: 11, weight: c.isSelected ? .semibold : .regular))
+                                        .foregroundStyle(c.isSelected ? activeAccent : Color.primary)
+                                        .lineLimit(1)
+                                    if c.isAuto {
+                                        Text("auto")
+                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(activeAccent)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(activeAccent.opacity(0.14))
+                                            .clipShape(RoundedRectangle(cornerRadius: 3.5))
+                                    }
+                                    Spacer()
+                                    Text(Fmt.usd(c.totalUsd))
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    Text(Fmt.vnd(c.totalVnd, compact: true))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 48, alignment: .trailing)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3.5)
+                                .background(c.isSelected ? activeAccent.opacity(0.14) : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                disclosureRow(
+                    title: store.pinnedConversationId == nil ? "Phiên: Tự động" : "Phiên: Đang ghim",
+                    badge: "\(s.recent.count)",
+                    isOpen: $store.showSessions
+                )
+                .hudTooltip(
+                    title: "Chọn phiên đang theo dõi",
+                    detail: "Tự động theo tab đang xem hoặc ghim cứng vào 1 phiên cụ thể.",
+                    alignTop: true,
+                    activeTip: $store.activeTip
+                )
+
+                if store.showSessions {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Button(action: {
+                            store.pinnedConversationId = nil
+                            store.refresh()
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("Tự động theo phiên đang xem")
+                                    .font(.system(size: 10.5, weight: store.pinnedConversationId == nil ? .semibold : .regular))
+                                Spacer()
+                            }
+                            .foregroundStyle(store.pinnedConversationId == nil ? activeAccent : .primary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach(s.recent.prefix(6)) { conv in
+                            Button(action: {
+                                store.pinnedConversationId = conv.id
+                                store.refresh()
+                            }) {
+                                HStack(spacing: 6) {
+                                    Text(conv.title)
+                                        .font(.system(size: 10.5, weight: conv.id == s.conversationId ? .semibold : .regular))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer()
+                                    Text(Fmt.tokens(conv.currentContextTokens))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(conv.id == s.conversationId ? surfaceBg : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 4.5))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                disclosureRow(
+                    title: "Tỷ giá & Cài đặt",
+                    badge: store.settings.autoVndRate ? "Auto · \(Int(s.usdToVnd))₫" : "\(Int(s.usdToVnd))₫",
+                    isOpen: $store.showSettings
+                )
+                .hudTooltip(
+                    title: "Tỷ giá & Giao diện",
+                    detail: "Chỉnh Sáng/Tối/Tự động, làm mới tỷ giá live hoặc nhập tay.",
+                    alignTop: true,
+                    activeTip: $store.activeTip
+                )
+
+                if store.showSettings {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            Text("Giao diện")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            HStack(spacing: 2) {
+                                ForEach(ThemeMode.allCases, id: \.self) { mode in
+                                    Button(action: { store.setThemeMode(mode) }) {
+                                        Text(mode.label)
+                                            .font(.system(size: 10, weight: store.themeMode == mode ? .semibold : .regular))
+                                            .foregroundStyle(store.themeMode == mode ? Color.primary : Color.secondary)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(store.themeMode == mode ? activeTabBg : Color.clear)
+                                            .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(2)
+                            .background(surfaceBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+
+                        if isClaudeActive {
+                            HStack(spacing: 6) {
+                                Text("Giới hạn")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                HStack(spacing: 2) {
+                                    ForEach([(200_000, "200K"), (400_000, "400K"), (1_000_000, "1M")], id: \.0) { opt in
+                                        Button(action: { store.setClaudeContextWindow(opt.0) }) {
+                                            Text(opt.1)
+                                                .font(.system(size: 10, weight: store.settings.claudeContextWindow == opt.0 ? .semibold : .regular))
+                                                .foregroundStyle(store.settings.claudeContextWindow == opt.0 ? Color.primary : Color.secondary)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 3)
+                                                .background(store.settings.claudeContextWindow == opt.0 ? activeTabBg : Color.clear)
+                                                .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(2)
+                                .background(surfaceBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                        }
+
+                        HStack(spacing: 5) {
+                            Text("Tỷ giá")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Text(store.settings.autoVndRate ? "Auto" : "Thủ công")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(store.settings.autoVndRate ? vndGreen : .secondary)
+                            Spacer()
+                            Button(action: { store.refreshExchangeRate(force: true) }) {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 9, weight: .semibold))
+                                    Text(store.isFetchingRate ? "..." : "Auto")
+                                        .font(.system(size: 10, weight: .medium))
+                                }
+                                .foregroundStyle(store.settings.autoVndRate ? activeAccent : .secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(surfaceBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Lấy tỷ giá USD→VND mới nhất")
+                        }
+
+                        HStack(spacing: 6) {
+                            Text("1 USD =")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            TextField("26200", text: $store.vndInputText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .frame(width: 78)
+                                .onSubmit { store.saveVndRate() }
+                            Text("₫")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(store.savedToast ? "Đã lưu" : "Lưu") {
+                                store.saveVndRate()
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.top, 2)
+                    .onAppear {
+                        store.onRequestKeyFocus?()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Orchestrator / Multi-Model Breakdown
+
+    @ViewBuilder
+    private func modelBreakdownSection(_ s: ContextSnapshot) -> some View {
+        let rows = Array(s.sessionByModel.prefix(5))
+        let isMultiModel = s.sessionByModel.count > 1
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                if isMultiModel {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(activeAccent)
+                    Text("\(s.mode == .antigravity ? "ORCHESTRATOR" : "MULTI-MODEL") · \(s.sessionByModel.count) MODELS")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("MODEL TRONG PHIÊN")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("\(s.calls) calls")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+            .hudTooltip(
+                title: isMultiModel ? "Phân bổ \(s.sessionByModel.count) models" : "Model trong phiên",
+                detail: isMultiModel
+                    ? "\(s.calls) calls phân bổ qua \(s.sessionByModel.count) dòng model."
+                    : "Tổng \(s.calls) lượt gọi trong phiên.",
+                alignTop: false,
+                activeTip: $store.activeTip
+            )
+
+            if isMultiModel {
+                GeometryReader { geo in
+                    let totalW = geo.size.width
+                    let spacingTotal = CGFloat(max(0, rows.count - 1)) * 1.5
+                    let usableW = max(1, totalW - spacingTotal)
+                    HStack(spacing: 1.5) {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                            let frac = max(0.03, row.sharePercent / 100.0)
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(modelAccentColor(row.id, index: idx))
+                                .frame(width: max(3, usableW * CGFloat(frac)), height: 4)
+                        }
+                    }
+                }
+                .frame(height: 4)
+            }
+
+            VStack(spacing: 4) {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                    HStack(spacing: 5) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(modelAccentColor(row.id, index: idx))
+                            .frame(width: 6, height: 6)
+
+                        Text(row.label)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Text("\(row.calls)×")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+
+                        Spacer(minLength: 4)
+
+                        if isMultiModel {
+                            Text("\(Int(row.sharePercent.rounded()))%")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Text(Fmt.usd(row.usd))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+
+                        Text(Fmt.vnd(row.usd * s.usdToVnd, compact: true))
+                            .font(.system(size: 10, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(idx == 0 ? vndGreen : .secondary)
+                            .frame(width: 48, alignment: .trailing)
+                    }
+                    .hudTooltip(
+                        title: isMultiModel ? "\(row.label) (\(Int(row.sharePercent.rounded()))%)" : row.label,
+                        detail: "\(row.calls) calls · \(Fmt.tokens(row.tokens)) tok · \(Fmt.usd(row.usd)) (\(Fmt.vnd(row.usd * s.usdToVnd, compact: true))).",
+                        alignTop: false,
+                        activeTip: $store.activeTip
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: Precision 28-Tick Context Bar
+
+    private func precisionTickBar(_ s: ContextSnapshot) -> some View {
+        let totalTicks = 28
+        let win = Double(max(1, s.contextWindow))
+        let pct = min(1.0, Double(s.currentContextTokens) / win)
+        let activeTicks = s.currentContextTokens > 0 ? max(1, Int((pct * Double(totalTicks)).rounded())) : 0
+
+        let lastTotal = max(1, s.lastInputTokens + s.lastCacheWriteTokens + s.lastCacheTokens + s.lastOutputTokens)
+        var inTicks = Int((Double(activeTicks) * Double(s.lastInputTokens) / Double(lastTotal)).rounded())
+        var cwTicks = Int((Double(activeTicks) * Double(s.lastCacheWriteTokens) / Double(lastTotal)).rounded())
+        var crTicks = Int((Double(activeTicks) * Double(s.lastCacheTokens) / Double(lastTotal)).rounded())
+        var outTicks = max(0, activeTicks - inTicks - cwTicks - crTicks)
+
+        if activeTicks > 0 && inTicks + cwTicks + crTicks + outTicks > activeTicks {
+            var excess = inTicks + cwTicks + crTicks + outTicks - activeTicks
+            while excess > 0 {
+                if crTicks > 0 { crTicks -= 1 }
+                else if cwTicks > 0 { cwTicks -= 1 }
+                else if inTicks > 0 { inTicks -= 1 }
+                else if outTicks > 0 { outTicks -= 1 }
+                excess -= 1
+            }
+        }
+        if activeTicks > 0 && s.lastOutputTokens > 0 && outTicks == 0 && crTicks > 1 {
+            outTicks = 1
+            crTicks -= 1
+        }
+        let neutralTick = Color.primary.opacity(isDark ? 0.10 : 0.085)
+
+        return HStack(spacing: 2) {
+            ForEach(0..<totalTicks, id: \.self) { idx in
+                let fill: Color = {
+                    if idx < inTicks { return Color(red: 0.23, green: 0.51, blue: 0.96) }
+                    if idx < inTicks + cwTicks { return Color(red: 0.94, green: 0.55, blue: 0.18) }
+                    if idx < inTicks + cwTicks + crTicks { return Color(red: 0.06, green: 0.73, blue: 0.51) }
+                    if idx < activeTicks { return Color(red: 0.55, green: 0.36, blue: 0.96) }
+                    return neutralTick
+                }()
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(fill)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 6)
+            }
+        }
+    }
+
+    // MARK: Actionable 3-Column Telemetry Strip
+
+    @ViewBuilder
+    private func telemetryStrip(_ s: ContextSnapshot) -> some View {
+        let promptTotal = max(1, s.totalInputTokens + s.totalCacheWriteTokens + s.totalCacheTokens)
+        let cacheHitPct = (Double(s.totalCacheTokens) / Double(promptTotal)) * 100.0
+        let cacheColor: Color = cacheHitPct >= 70
+            ? vndGreen
+            : (cacheHitPct >= 40 ? Color(red: 0.94, green: 0.60, blue: 0.14) : .secondary)
+        let freeTok = max(0, s.contextWindow - s.currentContextTokens)
+        let freePct = max(0, 100.0 - s.contextPercent)
+
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("CACHE HIT")
+                    .font(.system(size: 8, weight: .bold))
+                    .tracking(0.5)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                Text("\(Int(cacheHitPct.rounded()))%")
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(cacheColor)
+                    .lineLimit(1)
+                Text(s.cacheSavingsUsd > 0.001 ? "-\(Fmt.usd(s.cacheSavingsUsd))" : Fmt.tokens(s.totalCacheTokens))
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .hudTooltip(
+                title: "Tỷ lệ Prompt Cache",
+                detail: "\(Int(cacheHitPct.rounded()))% đọc từ cache · Tiết kiệm \(Fmt.usd(s.cacheSavingsUsd)).",
+                alignTop: true,
+                activeTip: $store.activeTip
+            )
+
+            Rectangle()
+                .fill(hairlineColor)
+                .frame(width: 0.5)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("TRỐNG")
+                    .font(.system(size: 8, weight: .bold))
+                    .tracking(0.5)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                Text(Fmt.tokens(freeTok))
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Text(String(format: "%.0f%% còn", freePct))
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .hudTooltip(
+                title: "Context còn trống",
+                detail: "Còn \(Fmt.tokens(freeTok)) tokens (\(String(format: "%.1f", freePct))%) trước giới hạn.",
+                alignTop: true,
+                activeTip: $store.activeTip
+            )
+
+            Rectangle()
+                .fill(hairlineColor)
+                .frame(width: 0.5)
+
+            Button(action: {
+                store.activeTab = .usage
+                if s.mode == .antigravity { store.refreshQuota() }
+            }) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("HÔM NAY")
+                        .font(.system(size: 8, weight: .bold))
+                        .tracking(0.5)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                    Text(Fmt.usd(s.usage.today.usd))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text(Fmt.vnd(s.usage.today.usd * s.usdToVnd, compact: true))
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(vndGreen)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hudTooltip(
+                title: "Chi tiêu hôm nay",
+                detail: "\(s.usage.today.calls) calls · \(Fmt.tokens(s.usage.today.tokens)) tok · Bấm mở Usage.",
+                alignTop: true,
+                activeTip: $store.activeTip
+            )
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(surfaceBg)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(hairlineColor, lineWidth: 0.5)
+        )
+    }
+
+    // MARK: Pinned Footer (Always Visible)
+
+    @ViewBuilder
+    private func pinnedFooter(_ s: ContextSnapshot) -> some View {
+        VStack(spacing: 0) {
+            hairline
+            HStack(spacing: 6) {
+                Button(action: {
+                    store.activeTab = .usage
+                    if s.mode == .antigravity { store.refreshQuota() }
+                }) {
+                    HStack(spacing: 5) {
+                        if s.mode == .antigravity, case .loaded(let buckets, _) = store.quotaStatus, !buckets.isEmpty {
+                            let isClaudeModel = s.pricing.provider == "Anthropic"
+                            let matchGroup = isClaudeModel ? "Claude / GPT" : "Gemini"
+                            let groupBuckets = buckets.filter { $0.groupName == matchGroup }
+                            let target = groupBuckets.first(where: { $0.windowLabel == "5 giờ" }) ?? groupBuckets.first ?? buckets[0]
+                            Circle()
+                                .fill(quotaColor(target.remainingPercent))
+                                .frame(width: 6, height: 6)
+                            Text("5h \(Int(target.remainingPercent.rounded()))%")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(quotaColor(target.remainingPercent))
+                            if !target.resetText.isEmpty {
+                                Text("· \(target.resetText)")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        } else {
+                            Circle()
+                                .fill(activeAccent)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("5h \(Fmt.usd(s.usage.last5h.usd))")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("· Hôm nay \(Fmt.usd(s.usage.today.usd))")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hudTooltip(
+                    title: s.mode == .antigravity ? "Hạn mức Quota" : "Chi tiêu gần đây",
+                    detail: {
+                        if s.mode == .antigravity, case .loaded(let buckets, _) = store.quotaStatus, !buckets.isEmpty {
+                            let isClaudeModel = s.pricing.provider == "Anthropic"
+                            let matchGroup = isClaudeModel ? "Claude / GPT" : "Gemini"
+                            let groupBuckets = buckets.filter { $0.groupName == matchGroup }
+                            let target = groupBuckets.first(where: { $0.windowLabel == "5 giờ" }) ?? groupBuckets.first ?? buckets[0]
+                            return "\(target.groupName) (\(target.windowLabel)) còn \(Int(target.remainingPercent.rounded()))% · Bấm mở Usage."
+                        }
+                        return "5h qua: \(Fmt.usd(s.usage.last5h.usd)) · Hôm nay: \(Fmt.usd(s.usage.today.usd)). Bấm mở tab Usage."
+                    }(),
+                    alignTop: true,
+                    activeTip: $store.activeTip
+                )
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 3.5) {
+                    if store.settings.autoVndRate {
+                        Circle()
+                            .fill(vndGreen)
+                            .frame(width: 5, height: 5)
+                    }
+                    Text("$1 = \(Int(s.usdToVnd))₫")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                .hudTooltip(
+                    title: "Tỷ giá USD → VND",
+                    detail: "1 USD = \(Fmt.vnd(s.usdToVnd)) (\(store.settings.autoVndRate ? "Tự động" : "Thủ công")).",
+                    alignTop: true,
+                    activeTip: $store.activeTip
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(footerBg)
+        }
+    }
+
+    // MARK: Usage Tab
+
+    @ViewBuilder
+    private func usageTabContent(_ s: ContextSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if s.mode == .antigravity {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("QUOTA TÀI KHOẢN")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .tracking(0.8)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(action: { store.refreshQuota() }) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 18)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Đồng bộ lại Quota")
+                    }
+
+                    switch store.quotaStatus {
+                    case .idle, .loading:
+                        Text("Đang kiểm tra Quota...")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+
+                    case .loaded(let buckets, _):
+                        VStack(spacing: 7) {
+                            ForEach(buckets) { b in
+                                VStack(alignment: .leading, spacing: 3.5) {
+                                    HStack {
+                                        Text("\(b.groupName) · \(b.windowLabel)")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(Int(b.remainingPercent.rounded()))% còn")
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .monospacedDigit()
+                                            .foregroundStyle(quotaColor(b.remainingPercent))
+                                    }
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            RoundedRectangle(cornerRadius: 2)
+                                                .fill(Color.primary.opacity(0.09))
+                                            RoundedRectangle(cornerRadius: 2)
+                                                .fill(quotaColor(b.remainingPercent))
+                                                .frame(width: max(3, geo.size.width * CGFloat(b.remainingPercent / 100.0)))
+                                        }
+                                    }
+                                    .frame(height: 4)
+                                    if !b.resetText.isEmpty {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "clock")
+                                                .font(.system(size: 8.5))
+                                            Text("Reset: \(b.resetText)")
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                        }
+                                        .foregroundStyle(.tertiary)
+                                    }
+                                }
+                                .hudTooltip(
+                                    title: "Quota \(b.groupName) · \(b.windowLabel)",
+                                    detail: "Còn lại \(Int(b.remainingPercent.rounded()))% · Reset: \(b.resetText).",
+                                    alignTop: false,
+                                    activeTip: $store.activeTip
+                                )
+                            }
+                        }
+
+                    case .cliNotInstalled:
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Để kéo % Quota 5h & Tuần tự động, cài thêm CLI chính thức `agy`:")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack {
+                                Text("brew install --cask antigravity-cli")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button(store.copiedAgyCmd ? "Đã copy" : "Copy") {
+                                    store.copyAgyInstallCommand()
+                                }
+                                .font(.system(size: 10, weight: .semibold))
+                                .controlSize(.mini)
+                            }
+                        }
+
+                    case .error(let msg):
+                        Text(msg)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                hairline
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("CHI TIÊU THỰC TẾ (\(s.usage.sessionCount) PHIÊN)")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .tracking(0.8)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("USD · VND")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+
+                usagePeriodRow("5 giờ qua", stats: s.usage.last5h, vndRate: s.usdToVnd, highlight: false)
+                    .hudTooltip(
+                        title: "Chi tiêu 5 giờ qua",
+                        detail: "\(s.usage.last5h.calls) calls · \(Fmt.tokens(s.usage.last5h.tokens)) tok · \(Fmt.usd(s.usage.last5h.usd)) (\(Fmt.vnd(s.usage.last5h.usd * s.usdToVnd))).",
+                        alignTop: true,
+                        activeTip: $store.activeTip
+                    )
+                usagePeriodRow("Hôm nay", stats: s.usage.today, vndRate: s.usdToVnd, highlight: true)
+                    .hudTooltip(
+                        title: "Chi tiêu hôm nay",
+                        detail: "\(s.usage.today.calls) calls · \(Fmt.tokens(s.usage.today.tokens)) tok · \(Fmt.usd(s.usage.today.usd)) (\(Fmt.vnd(s.usage.today.usd * s.usdToVnd))).",
+                        alignTop: true,
+                        activeTip: $store.activeTip
+                    )
+                usagePeriodRow("7 ngày qua", stats: s.usage.last7d, vndRate: s.usdToVnd, highlight: false)
+                    .hudTooltip(
+                        title: "Chi tiêu 7 ngày qua",
+                        detail: "\(s.usage.last7d.calls) calls · \(Fmt.tokens(s.usage.last7d.tokens)) tok · \(Fmt.usd(s.usage.last7d.usd)) (\(Fmt.vnd(s.usage.last7d.usd * s.usdToVnd))).",
+                        alignTop: true,
+                        activeTip: $store.activeTip
+                    )
+                usagePeriodRow("30 ngày qua", stats: s.usage.last30d, vndRate: s.usdToVnd, highlight: false)
+                    .hudTooltip(
+                        title: "Chi tiêu 30 ngày qua",
+                        detail: "\(s.usage.last30d.calls) calls · \(Fmt.tokens(s.usage.last30d.tokens)) tok · \(Fmt.usd(s.usage.last30d.usd)) (\(Fmt.vnd(s.usage.last30d.usd * s.usdToVnd))).",
+                        alignTop: true,
+                        activeTip: $store.activeTip
+                    )
+                usagePeriodRow("Tất cả", stats: s.usage.allTime, vndRate: s.usdToVnd, highlight: false)
+                    .hudTooltip(
+                        title: "Tổng chi tiêu",
+                        detail: "\(s.usage.allTime.calls) calls · \(Fmt.tokens(s.usage.allTime.tokens)) tok qua \(s.usage.sessionCount) phiên · \(Fmt.usd(s.usage.allTime.usd)).",
+                        alignTop: true,
+                        activeTip: $store.activeTip
+                    )
+            }
+
+            if !s.usage.byModel7d.isEmpty {
+                hairline
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("THEO MODEL (7 NGÀY)")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .tracking(0.8)
+                        .foregroundStyle(.secondary)
+
+                    ForEach(Array(s.usage.byModel7d.prefix(4).enumerated()), id: \.element.id) { idx, row in
+                        HStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(modelAccentColor(row.id, index: idx))
+                                .frame(width: 6, height: 6)
+                            Text(row.label)
+                                .font(.system(size: 11))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(Fmt.usd(row.usd))
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            Text(Fmt.vnd(row.usd * s.usdToVnd, compact: true))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 50, alignment: .trailing)
+                        }
+                        .hudTooltip(
+                            title: "\(row.label) (7 ngày)",
+                            detail: "\(Fmt.tokens(row.tokens)) tok · \(Fmt.usd(row.usd)) (\(Fmt.vnd(row.usd * s.usdToVnd))).",
+                            alignTop: true,
+                            activeTip: $store.activeTip
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func usagePeriodRow(_ label: String, stats: UsageBucketStats, vndRate: Double, highlight: Bool) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 11, weight: highlight ? .semibold : .regular))
+                .foregroundStyle(highlight ? .primary : .secondary)
+            Spacer()
+            Text(Fmt.tokens(stats.tokens))
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.tertiary)
+            Text(Fmt.usd(stats.usd))
+                .font(.system(size: 11, weight: highlight ? .bold : .medium, design: .monospaced))
+                .frame(minWidth: 46, alignment: .trailing)
+            Text(Fmt.vnd(stats.usd * vndRate, compact: true))
+                .font(.system(size: 10.5, weight: highlight ? .semibold : .regular, design: .monospaced))
+                .foregroundStyle(highlight ? vndGreen : .secondary)
+                .frame(minWidth: 48, alignment: .trailing)
+        }
+        .padding(.horizontal, highlight ? 7 : 2)
+        .padding(.vertical, highlight ? 4.5 : 1.5)
+        .background(highlight ? surfaceBg : Color.clear)
+        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .stroke(highlight ? hairlineColor : Color.clear, lineWidth: 0.5)
+        )
+    }
+
+    private func disclosureRow(title: String, badge: String, isOpen: Binding<Bool>) -> some View {
+        Button(action: { isOpen.wrappedValue.toggle() }) {
+            HStack(spacing: 5) {
+                Image(systemName: isOpen.wrappedValue ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 10)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(badge)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
