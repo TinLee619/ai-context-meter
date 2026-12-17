@@ -769,7 +769,28 @@ struct HUDView: View {
                             Text("Bảng giá")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
+                            if !store.pricingSyncStatus.isEmpty {
+                                Text(store.pricingSyncStatus)
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary.opacity(0.8))
+                                    .lineLimit(1)
+                            }
                             Spacer()
+                            Button(action: { store.refreshRemotePricing(force: true) }) {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 9, weight: .semibold))
+                                    Text(store.isSyncingPricing ? "..." : "Auto")
+                                        .font(.system(size: 10, weight: .medium))
+                                }
+                                .foregroundStyle(store.settings.autoPricingSync ? activeAccent : .secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(surfaceBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Đồng bộ bảng giá model mới nhất từ OpenRouter / LiteLLM")
                             Button {
                                 NSWorkspace.shared.open(DataReader.shared.ensurePricingFile())
                             } label: {

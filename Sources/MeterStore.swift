@@ -23,6 +23,8 @@ final class MeterStore: ObservableObject {
     @Published var showSettings: Bool = false
     @Published var vndInputText: String = "26200"
     @Published var isFetchingRate: Bool = false
+    @Published var isSyncingPricing: Bool = false
+    @Published var pricingSyncStatus: String = ""
     @Published var savedToast: Bool = false
 
     var onMenuBarUpdate: ((ContextSnapshot?) -> Void)?
@@ -35,6 +37,7 @@ final class MeterStore: ObservableObject {
     private var timer: Timer?
     private var quotaTimer: Timer?
     private var rateTimer: Timer?
+    private var pricingTimer: Timer?
     private let bgQueue = DispatchQueue(label: "local.ai.context-meter.reader", qos: .userInitiated)
     private let quotaQueue = DispatchQueue(label: "local.ai.context-meter.quota", qos: .utility)
     private var isFetching = false
@@ -49,6 +52,12 @@ final class MeterStore: ObservableObject {
         refreshQuota()
         if settings.autoVndRate {
             refreshExchangeRate(force: false)
+        }
+        if let meta = DataReader.shared.loadRemotePricingMeta() {
+            pricingSyncStatus = "\(meta.source) · \(meta.count) model"
+        }
+        if settings.autoPricingSync {
+            refreshRemotePricing(force: false)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             self?.warmUpOtherModes()
@@ -68,6 +77,11 @@ final class MeterStore: ObservableObject {
                 self?.refreshExchangeRate(force: false)
             }
         }
+        pricingTimer = Timer.scheduledTimer(withTimeInterval: 21600.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshRemotePricing(force: false)
+            }
+        }
     }
 
     func refreshExchangeRate(force: Bool) {
@@ -84,6 +98,34 @@ final class MeterStore: ObservableObject {
                 self.vndInputText = String(Int(rate))
                 DataReader.shared.saveSettings(self.settings)
                 self.refresh()
+            }
+        }
+    }
+
+    func refreshRemotePricing(force: Bool) {
+        if isSyncingPricing { return }
+        if !force {
+            if !settings.autoPricingSync { return }
+            if let meta = DataReader.shared.loadRemotePricingMeta(),
+               Date().timeIntervalSince(meta.updatedAt) < 86_400 {
+                return
+            }
+        }
+        isSyncingPricing = true
+        DataReader.shared.fetchRemotePricing { [weak self] meta in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isSyncingPricing = false
+                if let meta = meta {
+                    self.pricingSyncStatus = "\(meta.source) · \(meta.count) model"
+                    if force {
+                        self.settings.autoPricingSync = true
+                        DataReader.shared.saveSettings(self.settings)
+                    }
+                    self.refresh(force: true)
+                } else if force && self.pricingSyncStatus.isEmpty {
+                    self.pricingSyncStatus = "Offline"
+                }
             }
         }
     }

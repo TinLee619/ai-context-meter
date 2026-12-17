@@ -18,6 +18,7 @@ final class DataReader {
     private lazy var appSupportRoot = home.appendingPathComponent("Library/Application Support/AIContextMeter")
     private lazy var settingsFile = appSupportRoot.appendingPathComponent("settings.json")
     private lazy var pricingFile = appSupportRoot.appendingPathComponent("pricing.json")
+    private lazy var remotePricingFile = appSupportRoot.appendingPathComponent("pricing-remote.json")
 
     private lazy var annotationRoots: [URL] = [
         home.appendingPathComponent(".gemini/antigravity/annotations"),
@@ -46,6 +47,7 @@ final class DataReader {
     private var codexThreadsCacheKey: (Int64, Int64, Int64, Int64) = (0, 0, 0, 0)
     private var codexThreadsCache: [CodexThreadMeta] = []
     private var pricingFileStatKey: (TimeInterval, Int64) = (-2, -1)
+    private var remotePricingStatKey: (TimeInterval, Int64) = (-2, -1)
 
     private static let secRegex = try! NSRegularExpression(pattern: #"seconds:(\d+)"#)
     private static let nanoRegex = try! NSRegularExpression(pattern: #"nanos:(\d+)"#)
@@ -64,49 +66,75 @@ final class DataReader {
         let models: [ModelPricing]
     }
 
+    private struct RemotePricingCache: Codable {
+        let source: String
+        let updatedAt: Date
+        let models: [ModelPricing]
+    }
+
     func ensurePricingFile() -> URL {
         if !FileManager.default.fileExists(atPath: pricingFile.path) {
             try? FileManager.default.createDirectory(at: appSupportRoot, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let data = try? encoder.encode(PricingFileEnvelope(models: PricingCatalog.builtIn)) {
+            if let data = try? encoder.encode(PricingFileEnvelope(models: PricingCatalog.all)) {
                 try? data.write(to: pricingFile, options: .atomic)
             }
         }
         return pricingFile
     }
 
-    func reloadCustomPricingIfNeeded() {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: pricingFile.path)
-        let key: (TimeInterval, Int64)
-        if let attrs = attrs,
+    private func fileStatKey(for url: URL) -> (TimeInterval, Int64) {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
            let mdate = attrs[.modificationDate] as? Date,
            let size = attrs[.size] as? NSNumber {
-            key = (mdate.timeIntervalSince1970, size.int64Value)
-        } else {
-            key = (-1, -1)
+            return (mdate.timeIntervalSince1970, size.int64Value)
         }
+        return (-1, -1)
+    }
+
+    func loadRemotePricingMeta() -> (source: String, updatedAt: Date, count: Int)? {
+        guard let data = try? Data(contentsOf: remotePricingFile) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let cache = try? decoder.decode(RemotePricingCache.self, from: data) else { return nil }
+        return (cache.source, cache.updatedAt, cache.models.count)
+    }
+
+    func reloadCustomPricingIfNeeded() {
+        let rKey = fileStatKey(for: remotePricingFile)
+        let lKey = fileStatKey(for: pricingFile)
 
         cacheLock.lock()
-        let unchanged = (key == pricingFileStatKey)
-        if !unchanged {
-            pricingFileStatKey = key
-        }
+        let remoteChanged = (rKey != remotePricingStatKey)
+        if remoteChanged { remotePricingStatKey = rKey }
+        let localChanged = (lKey != pricingFileStatKey)
+        if localChanged { pricingFileStatKey = lKey }
         cacheLock.unlock()
 
-        if unchanged { return }
-
-        guard key.0 >= 0 else {
-            PricingCatalog.applyOverrides([])
-            return
+        if remoteChanged {
+            if rKey.0 < 0 {
+                PricingCatalog.applyRemoteOverrides([])
+            } else if let data = try? Data(contentsOf: remotePricingFile) {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                if let cache = try? decoder.decode(RemotePricingCache.self, from: data) {
+                    PricingCatalog.applyRemoteOverrides(cache.models)
+                }
+            }
         }
 
-        guard let data = try? Data(contentsOf: pricingFile) else { return }
-        let decoder = JSONDecoder()
-        if let envelope = try? decoder.decode(PricingFileEnvelope.self, from: data) {
-            PricingCatalog.applyOverrides(envelope.models)
-        } else if let list = try? decoder.decode([ModelPricing].self, from: data) {
-            PricingCatalog.applyOverrides(list)
+        if localChanged {
+            if lKey.0 < 0 {
+                PricingCatalog.applyLocalOverrides([])
+            } else if let data = try? Data(contentsOf: pricingFile) {
+                let decoder = JSONDecoder()
+                if let envelope = try? decoder.decode(PricingFileEnvelope.self, from: data) {
+                    PricingCatalog.applyLocalOverrides(envelope.models)
+                } else if let list = try? decoder.decode([ModelPricing].self, from: data) {
+                    PricingCatalog.applyLocalOverrides(list)
+                }
+            }
         }
     }
 
@@ -1543,6 +1571,236 @@ final class DataReader {
                 }
             }
             self?.tryFetchRate(endpoints: endpoints, index: index + 1, completion: completion)
+        }.resume()
+    }
+
+    // MARK: - Live Remote Model Pricing Sync (OpenRouter + LiteLLM fallback)
+
+    private struct RemoteRateSample {
+        let input: Double
+        let cacheWrite: Double?
+        let cacheRead: Double?
+        let output: Double
+        let contextWindow: Int?
+        let longInput: Double?
+        let longCacheRead: Double?
+        let longOutput: Double?
+    }
+
+    private static let remotePricingAliases: [String: [String]] = [
+        "gemini-4-neon": ["google/gemini-4-neon", "gemini-4-neon"],
+        "gemini-4-carbon": ["google/gemini-4-carbon", "gemini-4-carbon"],
+        "gemini-4-hydrogen": ["google/gemini-4-hydrogen", "gemini-4-hydrogen"],
+        "gemini-3.1-pro": [
+            "google/gemini-3.1-pro-preview", "google/gemini-3.1-pro", "google/gemini-2.5-pro",
+            "gemini-3.1-pro-preview", "gemini-3.1-pro", "gemini-2.5-pro",
+        ],
+        "gemini-3.8-flash": [
+            "google/gemini-3.8-flash", "google/gemini-3-flash-preview", "google/gemini-2.5-flash",
+            "gemini-3.8-flash", "gemini-3-flash-preview", "gemini-2.5-flash",
+        ],
+        "gemini-3.5-flash-lite": ["google/gemini-2.5-flash-lite", "gemini-2.5-flash-lite"],
+        "claude-opus-5.5": ["anthropic/claude-opus-5.5", "claude-opus-5-5", "claude-opus-5.5"],
+        "claude-sonnet-5.5": ["anthropic/claude-sonnet-5.5", "claude-sonnet-5-5", "claude-sonnet-5.5"],
+        "claude-haiku-5.5": ["anthropic/claude-haiku-5.5", "claude-haiku-5-5", "claude-haiku-5.5"],
+        "claude-opus-4.6": [
+            "anthropic/claude-opus-4.6", "anthropic/claude-opus-4.5",
+            "claude-opus-4-6", "claude-opus-4-5",
+        ],
+        "claude-sonnet-4.6": [
+            "anthropic/claude-sonnet-4.6", "anthropic/claude-sonnet-4.5",
+            "claude-sonnet-4-6", "claude-sonnet-4-5",
+        ],
+        "claude-haiku-4.5": ["anthropic/claude-haiku-4.5", "claude-haiku-4-5"],
+        "gpt-6.2-astra": ["openai/gpt-6.2-astra", "gpt-6.2-astra"],
+        "gpt-6.2-sol": ["openai/gpt-6.2-sol", "gpt-6.2-sol"],
+        "gpt-5-codex": [
+            "openai/gpt-5-codex", "openai/gpt-5.3-codex", "openai/gpt-5",
+            "gpt-5-codex", "gpt-5.3-codex", "gpt-5",
+        ],
+        "gpt-mini": ["openai/gpt-5-mini", "openai/o4-mini", "gpt-5-mini", "o4-mini"],
+        "gpt-codex": ["openai/o3", "o3"],
+    ]
+
+    private static func perMillion(_ raw: Any?) -> Double? {
+        let tokenPrice: Double?
+        if let num = raw as? NSNumber {
+            tokenPrice = num.doubleValue
+        } else if let str = raw as? String {
+            tokenPrice = Double(str.trimmingCharacters(in: .whitespaces))
+        } else {
+            tokenPrice = nil
+        }
+        guard let p = tokenPrice, p.isFinite, p >= 0 else { return nil }
+        let perM = p * 1_000_000.0
+        return (perM * 10_000.0).rounded() / 10_000.0
+    }
+
+    private func buildRemoteOverrides(from samples: [String: RemoteRateSample]) -> [ModelPricing] {
+        var result: [ModelPricing] = []
+        for base in PricingCatalog.builtIn {
+            guard let aliases = Self.remotePricingAliases[base.id] else { continue }
+            guard let hit = aliases.compactMap({ samples[$0] }).first else { continue }
+            guard hit.input > 0, hit.input <= 200.0, hit.output > 0, hit.output <= 1000.0 else { continue }
+
+            let crRatio = base.input > 0 ? (base.cacheRead / base.input) : 0.1
+            let cacheRead: Double
+            if let r = hit.cacheRead, r >= 0, r <= hit.input {
+                cacheRead = r
+            } else {
+                cacheRead = ((hit.input * crRatio) * 10_000.0).rounded() / 10_000.0
+            }
+
+            let cacheWrite5m: Double
+            let cacheWrite1h: Double
+            if let cw = hit.cacheWrite, cw > hit.input, cw <= hit.input * 3.0 {
+                cacheWrite5m = cw
+                cacheWrite1h = base.provider == "Anthropic" ? max(cw * 1.6, hit.input * 2.0) : cw
+            } else if base.provider == "Anthropic" {
+                cacheWrite5m = ((hit.input * 1.25) * 10_000.0).rounded() / 10_000.0
+                cacheWrite1h = ((hit.input * 2.0) * 10_000.0).rounded() / 10_000.0
+            } else {
+                cacheWrite5m = hit.input
+                cacheWrite1h = hit.input
+            }
+
+            let ctx: Int
+            if let rc = hit.contextWindow, rc >= 32_000, rc <= 2_000_000 {
+                ctx = max(base.contextWindow, rc)
+            } else {
+                ctx = base.contextWindow
+            }
+
+            let longTh = base.longContextThreshold ?? (hit.longInput != nil ? 200_000 : nil)
+            let longIn = hit.longInput ?? base.longInput
+            let longCr = hit.longCacheRead ?? base.longCacheRead
+            let longOut = hit.longOutput ?? base.longOutput
+
+            result.append(ModelPricing(
+                id: base.id,
+                label: base.label,
+                provider: base.provider,
+                matchers: base.matchers,
+                contextWindow: ctx,
+                input: hit.input,
+                cacheWrite5m: cacheWrite5m,
+                cacheWrite1h: cacheWrite1h,
+                cacheRead: cacheRead,
+                output: hit.output,
+                longContextThreshold: longTh,
+                longInput: longIn,
+                longCacheRead: longCr,
+                longOutput: longOut
+            ))
+        }
+        return result
+    }
+
+    private func saveRemotePricingCache(source: String, models: [ModelPricing]) -> Date {
+        let now = Date()
+        let cache = RemotePricingCache(source: source, updatedAt: now, models: models)
+        try? FileManager.default.createDirectory(at: appSupportRoot, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(cache) {
+            try? data.write(to: remotePricingFile, options: .atomic)
+        }
+        let rKey = fileStatKey(for: remotePricingFile)
+        cacheLock.lock()
+        remotePricingStatKey = rKey
+        cacheLock.unlock()
+        PricingCatalog.applyRemoteOverrides(models)
+        return now
+    }
+
+    func fetchRemotePricing(completion: @escaping ((source: String, updatedAt: Date, count: Int)?) -> Void) {
+        guard let orUrl = URL(string: "https://openrouter.ai/api/v1/models") else {
+            fetchLiteLLMPricing(completion: completion)
+            return
+        }
+        var req = URLRequest(url: orUrl, timeoutInterval: 10.0)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self = self else { return }
+            if let data = data,
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let items = root["data"] as? [[String: Any]] {
+                var samples: [String: RemoteRateSample] = [:]
+                for item in items {
+                    guard let id = item["id"] as? String,
+                          let pricing = item["pricing"] as? [String: Any],
+                          let inRate = Self.perMillion(pricing["prompt"]),
+                          let outRate = Self.perMillion(pricing["completion"]) else { continue }
+                    let ctx = (item["context_length"] as? NSNumber)?.intValue
+                    let cacheRead = Self.perMillion(pricing["input_cache_read"])
+                    let cacheWrite = Self.perMillion(pricing["input_cache_write"])
+                    samples[id.lowercased()] = RemoteRateSample(
+                        input: inRate,
+                        cacheWrite: cacheWrite,
+                        cacheRead: cacheRead,
+                        output: outRate,
+                        contextWindow: ctx,
+                        longInput: nil,
+                        longCacheRead: nil,
+                        longOutput: nil
+                    )
+                }
+                let matched = self.buildRemoteOverrides(from: samples)
+                if !matched.isEmpty {
+                    let now = self.saveRemotePricingCache(source: "OpenRouter", models: matched)
+                    completion(("OpenRouter", now, matched.count))
+                    return
+                }
+            }
+            self.fetchLiteLLMPricing(completion: completion)
+        }.resume()
+    }
+
+    private func fetchLiteLLMPricing(completion: @escaping ((source: String, updatedAt: Date, count: Int)?) -> Void) {
+        guard let url = URL(string: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json") else {
+            completion(nil)
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 12.0)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self = self else { return }
+            guard let data = data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                completion(nil)
+                return
+            }
+            var samples: [String: RemoteRateSample] = [:]
+            for (rawKey, rawVal) in root {
+                guard let info = rawVal as? [String: Any],
+                      let inRate = Self.perMillion(info["input_cost_per_token"]),
+                      let outRate = Self.perMillion(info["output_cost_per_token"]) else { continue }
+                let ctx = (info["max_input_tokens"] as? NSNumber)?.intValue
+                    ?? (info["max_tokens"] as? NSNumber)?.intValue
+                let cacheRead = Self.perMillion(info["cache_read_input_token_cost"])
+                let cacheWrite = Self.perMillion(info["cache_creation_input_token_cost"])
+                let longIn = Self.perMillion(info["input_cost_per_token_above_200k_tokens"])
+                let longCr = Self.perMillion(info["cache_read_input_token_cost_above_200k_tokens"])
+                let longOut = Self.perMillion(info["output_cost_per_token_above_200k_tokens"])
+                samples[rawKey.lowercased()] = RemoteRateSample(
+                    input: inRate,
+                    cacheWrite: cacheWrite,
+                    cacheRead: cacheRead,
+                    output: outRate,
+                    contextWindow: ctx,
+                    longInput: longIn,
+                    longCacheRead: longCr,
+                    longOutput: longOut
+                )
+            }
+            let matched = self.buildRemoteOverrides(from: samples)
+            guard !matched.isEmpty else {
+                completion(nil)
+                return
+            }
+            let now = self.saveRemotePricingCache(source: "LiteLLM", models: matched)
+            completion(("LiteLLM", now, matched.count))
         }.resume()
     }
 }

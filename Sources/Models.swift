@@ -80,6 +80,7 @@ struct ModelPricing: Identifiable, Hashable, Codable {
 struct MeterSettings: Codable, Equatable {
     var usdToVnd: Double = 26200
     var autoVndRate: Bool = true
+    var autoPricingSync: Bool = true
     var pricingMode: String = "auto"
     var claudeContextWindow: Int = 400_000
     var customRates: CustomRates = CustomRates()
@@ -90,6 +91,7 @@ struct MeterSettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         usdToVnd = try c.decodeIfPresent(Double.self, forKey: .usdToVnd) ?? 26200
         autoVndRate = try c.decodeIfPresent(Bool.self, forKey: .autoVndRate) ?? true
+        autoPricingSync = try c.decodeIfPresent(Bool.self, forKey: .autoPricingSync) ?? true
         pricingMode = try c.decodeIfPresent(String.self, forKey: .pricingMode) ?? "auto"
         claudeContextWindow = try c.decodeIfPresent(Int.self, forKey: .claudeContextWindow) ?? 400_000
         customRates = try c.decodeIfPresent(CustomRates.self, forKey: .customRates) ?? CustomRates()
@@ -386,6 +388,8 @@ enum PricingCatalog {
     ]
 
     private static let lock = NSLock()
+    private static var remoteOverrides: [ModelPricing] = []
+    private static var localOverrides: [ModelPricing] = []
     private static var activeCatalog: [ModelPricing] = builtIn
 
     static var all: [ModelPricing] {
@@ -394,18 +398,41 @@ enum PricingCatalog {
         return activeCatalog
     }
 
-    static func applyOverrides(_ overrides: [ModelPricing]) {
+    private static func rebuildLocked() {
         var merged = builtIn
-        for entry in overrides {
+        for entry in remoteOverrides {
             if let idx = merged.firstIndex(where: { $0.id == entry.id }) {
                 merged[idx] = entry
             } else {
                 merged.append(entry)
             }
         }
-        lock.lock()
+        for entry in localOverrides {
+            if let idx = merged.firstIndex(where: { $0.id == entry.id }) {
+                merged[idx] = entry
+            } else {
+                merged.append(entry)
+            }
+        }
         activeCatalog = merged
+    }
+
+    static func applyRemoteOverrides(_ overrides: [ModelPricing]) {
+        lock.lock()
+        remoteOverrides = overrides
+        rebuildLocked()
         lock.unlock()
+    }
+
+    static func applyLocalOverrides(_ overrides: [ModelPricing]) {
+        lock.lock()
+        localOverrides = overrides
+        rebuildLocked()
+        lock.unlock()
+    }
+
+    static func applyOverrides(_ overrides: [ModelPricing]) {
+        applyLocalOverrides(overrides)
     }
 
     static let agyCompareIds = [

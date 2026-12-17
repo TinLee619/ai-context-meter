@@ -511,6 +511,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menu.addItem(barParent)
 
             menu.addItem(.separator())
+            menu.addItem(withTitle: "Cập nhật bảng giá model ngay", action: #selector(syncPricingNow), keyEquivalent: "")
             menu.addItem(withTitle: "Sửa bảng giá model (pricing.json)...", action: #selector(openPricingJson), keyEquivalent: "")
             menu.addItem(withTitle: "Đặt lại vị trí góc trên phải", action: #selector(resetPosition), keyEquivalent: "")
             menu.addItem(.separator())
@@ -594,6 +595,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         fitPanelToContent(preserveTopRight: false)
         positionTopRight()
         syncPanelVisibilityForFrontmostApp()
+    }
+
+    @objc private func syncPricingNow() {
+        store.refreshRemotePricing(force: true)
     }
 
     @objc private func openPricingJson() {
