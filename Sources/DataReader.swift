@@ -17,6 +17,7 @@ final class DataReader {
     private let home = FileManager.default.homeDirectoryForCurrentUser
     private lazy var appSupportRoot = home.appendingPathComponent("Library/Application Support/AIContextMeter")
     private lazy var settingsFile = appSupportRoot.appendingPathComponent("settings.json")
+    private lazy var pricingFile = appSupportRoot.appendingPathComponent("pricing.json")
 
     private lazy var annotationRoots: [URL] = [
         home.appendingPathComponent(".gemini/antigravity/annotations"),
@@ -44,6 +45,7 @@ final class DataReader {
     private var desktopMetaCache: [String: CachedDesktopSessionMeta] = [:]
     private var codexThreadsCacheKey: (Int64, Int64, Int64, Int64) = (0, 0, 0, 0)
     private var codexThreadsCache: [CodexThreadMeta] = []
+    private var pricingFileStatKey: (TimeInterval, Int64) = (-2, -1)
 
     private static let secRegex = try! NSRegularExpression(pattern: #"seconds:(\d+)"#)
     private static let nanoRegex = try! NSRegularExpression(pattern: #"nanos:(\d+)"#)
@@ -58,7 +60,58 @@ final class DataReader {
         return f2.date(from: str)
     }
 
+    private struct PricingFileEnvelope: Codable {
+        let models: [ModelPricing]
+    }
+
+    func ensurePricingFile() -> URL {
+        if !FileManager.default.fileExists(atPath: pricingFile.path) {
+            try? FileManager.default.createDirectory(at: appSupportRoot, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(PricingFileEnvelope(models: PricingCatalog.builtIn)) {
+                try? data.write(to: pricingFile, options: .atomic)
+            }
+        }
+        return pricingFile
+    }
+
+    func reloadCustomPricingIfNeeded() {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: pricingFile.path)
+        let key: (TimeInterval, Int64)
+        if let attrs = attrs,
+           let mdate = attrs[.modificationDate] as? Date,
+           let size = attrs[.size] as? NSNumber {
+            key = (mdate.timeIntervalSince1970, size.int64Value)
+        } else {
+            key = (-1, -1)
+        }
+
+        cacheLock.lock()
+        let unchanged = (key == pricingFileStatKey)
+        if !unchanged {
+            pricingFileStatKey = key
+        }
+        cacheLock.unlock()
+
+        if unchanged { return }
+
+        guard key.0 >= 0 else {
+            PricingCatalog.applyOverrides([])
+            return
+        }
+
+        guard let data = try? Data(contentsOf: pricingFile) else { return }
+        let decoder = JSONDecoder()
+        if let envelope = try? decoder.decode(PricingFileEnvelope.self, from: data) {
+            PricingCatalog.applyOverrides(envelope.models)
+        } else if let list = try? decoder.decode([ModelPricing].self, from: data) {
+            PricingCatalog.applyOverrides(list)
+        }
+    }
+
     func loadSettings() -> MeterSettings {
+        reloadCustomPricingIfNeeded()
         if let data = try? Data(contentsOf: settingsFile),
            let decoded = try? JSONDecoder().decode(MeterSettings.self, from: data) {
             return decoded

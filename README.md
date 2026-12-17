@@ -15,6 +15,9 @@ A lightweight native SwiftUI/AppKit macOS Menu Bar & floating HUD that tracks **
   - Progress ring + tabular numbers with right-click density modes (`Full`, `Compact`, `Minimal`).
 - **Live USD → VND Exchange Rate**
   - Auto-updates live market rates (with manual override support).
+- **Custom Model Pricing (`pricing.json`)**
+  - Hot-reloads custom or updated model pricing without rebuilding. Open it anytime from **Tỷ giá & Cài đặt → Bảng giá (`pricing.json`)** or right-clicking the Menu Bar icon → **Sửa bảng giá model (pricing.json)...** (`~/Library/Application Support/AIContextMeter/pricing.json`).
+  - Supports either `{"models": [...]}` or a plain JSON array `[...]`; entries match by `id` (override built-ins or append new models, `cacheWrite5m`/`cacheWrite1h` default to `input` if omitted).
 
 ## Requirements
 
@@ -45,3 +48,8 @@ open dist/AIContextMeter.app
 ```bash
 ./scripts/uninstall.sh
 ```
+
+## License
+
+[MIT](LICENSE)
+

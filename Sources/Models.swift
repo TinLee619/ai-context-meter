@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - Pricing & Settings Models
 
-struct ModelPricing: Identifiable, Hashable {
+struct ModelPricing: Identifiable, Hashable, Codable {
     let id: String
     let label: String
     let provider: String
@@ -18,6 +18,63 @@ struct ModelPricing: Identifiable, Hashable {
     let longInput: Double?
     let longCacheRead: Double?
     let longOutput: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, provider, matchers, contextWindow
+        case input, cacheWrite5m, cacheWrite1h, cacheRead, output
+        case longContextThreshold, longInput, longCacheRead, longOutput
+    }
+
+    init(
+        id: String,
+        label: String,
+        provider: String,
+        matchers: [String],
+        contextWindow: Int,
+        input: Double,
+        cacheWrite5m: Double,
+        cacheWrite1h: Double,
+        cacheRead: Double,
+        output: Double,
+        longContextThreshold: Int? = nil,
+        longInput: Double? = nil,
+        longCacheRead: Double? = nil,
+        longOutput: Double? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.provider = provider
+        self.matchers = matchers
+        self.contextWindow = contextWindow
+        self.input = input
+        self.cacheWrite5m = cacheWrite5m
+        self.cacheWrite1h = cacheWrite1h
+        self.cacheRead = cacheRead
+        self.output = output
+        self.longContextThreshold = longContextThreshold
+        self.longInput = longInput
+        self.longCacheRead = longCacheRead
+        self.longOutput = longOutput
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        provider = try c.decode(String.self, forKey: .provider)
+        matchers = try c.decode([String].self, forKey: .matchers)
+        contextWindow = try c.decode(Int.self, forKey: .contextWindow)
+        let inputVal = try c.decode(Double.self, forKey: .input)
+        input = inputVal
+        cacheWrite5m = try c.decodeIfPresent(Double.self, forKey: .cacheWrite5m) ?? inputVal
+        cacheWrite1h = try c.decodeIfPresent(Double.self, forKey: .cacheWrite1h) ?? inputVal
+        cacheRead = try c.decode(Double.self, forKey: .cacheRead)
+        output = try c.decode(Double.self, forKey: .output)
+        longContextThreshold = try c.decodeIfPresent(Int.self, forKey: .longContextThreshold)
+        longInput = try c.decodeIfPresent(Double.self, forKey: .longInput)
+        longCacheRead = try c.decodeIfPresent(Double.self, forKey: .longCacheRead)
+        longOutput = try c.decodeIfPresent(Double.self, forKey: .longOutput)
+    }
 }
 
 struct MeterSettings: Codable, Equatable {
@@ -223,7 +280,7 @@ struct ContextSnapshot: Equatable {
 // MARK: - Unified Pricing Catalog
 
 enum PricingCatalog {
-    static let all: [ModelPricing] = [
+    static let builtIn: [ModelPricing] = [
         ModelPricing(
             id: "gemini-4-neon", label: "Gemini 4 Neon", provider: "Google",
             matchers: ["gemini-4-neon", "neon"], contextWindow: 1_000_000,
@@ -327,6 +384,29 @@ enum PricingCatalog {
             longContextThreshold: nil, longInput: nil, longCacheRead: nil, longOutput: nil
         ),
     ]
+
+    private static let lock = NSLock()
+    private static var activeCatalog: [ModelPricing] = builtIn
+
+    static var all: [ModelPricing] {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeCatalog
+    }
+
+    static func applyOverrides(_ overrides: [ModelPricing]) {
+        var merged = builtIn
+        for entry in overrides {
+            if let idx = merged.firstIndex(where: { $0.id == entry.id }) {
+                merged[idx] = entry
+            } else {
+                merged.append(entry)
+            }
+        }
+        lock.lock()
+        activeCatalog = merged
+        lock.unlock()
+    }
 
     static let agyCompareIds = [
         "gemini-4-neon", "gemini-3.1-pro", "gemini-3.8-flash",

@@ -764,6 +764,20 @@ struct HUDView: View {
                             .font(.system(size: 11, weight: .semibold))
                             .controlSize(.small)
                         }
+
+                        HStack(spacing: 6) {
+                            Text("Bảng giá")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                NSWorkspace.shared.open(DataReader.shared.ensurePricingFile())
+                            } label: {
+                                Label("pricing.json", systemImage: "doc.text")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .controlSize(.small)
+                        }
                     }
                     .padding(.top, 2)
                     .onAppear {

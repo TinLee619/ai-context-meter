@@ -1,0 +1,32 @@
+name: Build macOS App
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Swift toolchain
+        run: swiftc --version
+
+      - name: Build AIContextMeter.app
+        run: chmod +x scripts/build.sh && ./scripts/build.sh
+
+      - name: Verify app bundle structure
+        run: |
+          test -d dist/AIContextMeter.app/Contents/MacOS
+          test -x dist/AIContextMeter.app/Contents/MacOS/AIContextMeter
+          file dist/AIContextMeter.app/Contents/MacOS/AIContextMeter
+
+      - name: Upload built app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIContextMeter-macOS
+          path: dist/AIContextMeter.app
