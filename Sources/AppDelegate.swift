@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var onlyOverAIApps: Bool = UserDefaults.standard.object(forKey: "AIContextMeter.onlyOverAIApps") as? Bool ?? true
     private var includeClaudeDesktop: Bool = UserDefaults.standard.object(forKey: "AIContextMeter.includeClaudeDesktop") as? Bool ?? true
+    private var includeCodexDesktop: Bool = UserDefaults.standard.object(forKey: "AIContextMeter.includeCodexDesktop") as? Bool ?? true
     private var includeTerminalAndEditor: Bool = UserDefaults.standard.object(forKey: "AIContextMeter.includeTerminalAndEditor") as? Bool ?? true
     private var menuBarStyle: MenuBarStyle = MenuBarStyle(rawValue: UserDefaults.standard.string(forKey: "AIContextMeter.menuBarStyle") ?? "full") ?? .full
     private var userHidPanel: Bool = false
@@ -120,6 +121,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
+    private func isCodexDesktopApp(_ app: NSRunningApplication?) -> Bool {
+        guard let app = app else { return false }
+        let bid = (app.bundleIdentifier ?? "").lowercased()
+        let name = (app.localizedName ?? "").lowercased()
+        if bid.hasPrefix("com.openai.codex") { return true }
+        if name.contains("codex") { return true }
+        return false
+    }
+
     private func isTerminalOrEditor(_ app: NSRunningApplication?) -> Bool {
         guard let app = app else { return false }
         let bid = (app.bundleIdentifier ?? "").lowercased()
@@ -185,6 +195,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showPanel()
             return
         }
+        if includeCodexDesktop && isCodexDesktopApp(front) {
+            if store.frontmostMode != .codexDesktop {
+                store.frontmostMode = .codexDesktop
+                store.pinnedConversationId = nil
+                store.refresh()
+            }
+            showPanel()
+            return
+        }
         if includeTerminalAndEditor && isTerminalOrEditor(front) {
             if store.frontmostMode != .terminalOrEditor {
                 store.frontmostMode = .terminalOrEditor
@@ -203,7 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: - Retina Vector Menu Bar
 
-    private func makeMenuBarRingImage(percent: Double?, isClaude: Bool) -> NSImage {
+    private func makeMenuBarRingImage(percent: Double?, isClaude: Bool, isCodex: Bool) -> NSImage {
         let size = NSSize(width: 15, height: 15)
         let appearance = statusItem?.button?.effectiveAppearance
         let img = NSImage(size: size, flipped: false) { _ in
@@ -220,6 +239,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         levelColor = NSColor(srgbRed: 0.94, green: 0.60, blue: 0.14, alpha: 1.0)
                     } else if isClaude {
                         levelColor = NSColor(srgbRed: 0.85, green: 0.45, blue: 0.29, alpha: 1.0)
+                    } else if isCodex {
+                        levelColor = NSColor(srgbRed: 0.08, green: 0.72, blue: 0.52, alpha: 1.0)
                     } else {
                         levelColor = NSColor(srgbRed: 0.12, green: 0.75, blue: 0.49, alpha: 1.0)
                     }
@@ -280,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let btn = statusItem.button {
             btn.imagePosition = .imageLeading
             btn.imageHugsTitle = true
-            btn.image = makeMenuBarRingImage(percent: nil, isClaude: false)
+            btn.image = makeMenuBarRingImage(percent: nil, isClaude: false, isCodex: false)
             btn.target = self
             btn.action = #selector(handleStatusBarClick(_:))
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -297,7 +318,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func updateMenuBarTitle(_ snap: ContextSnapshot?) {
         guard let btn = statusItem?.button else { return }
         let isClaude = (snap?.mode == .claudeDesktop) || (snap?.sourceLabel == "Claude Code")
-        btn.image = makeMenuBarRingImage(percent: snap?.contextPercent, isClaude: isClaude)
+        let isCodex = (snap?.mode == .codexDesktop) || (snap?.sourceLabel == "Codex")
+        btn.image = makeMenuBarRingImage(percent: snap?.contextPercent, isClaude: isClaude, isCodex: isCodex)
 
         guard let s = snap else {
             btn.attributedTitle = NSAttributedString(
@@ -465,6 +487,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             claudeItem.state = includeClaudeDesktop ? .on : .off
             menu.addItem(claudeItem)
 
+            let codexItem = NSMenuItem(title: "Theo dõi Codex Desktop", action: #selector(toggleIncludeCodex), keyEquivalent: "")
+            codexItem.state = includeCodexDesktop ? .on : .off
+            menu.addItem(codexItem)
+
             let termItem = NSMenuItem(title: "Theo dõi Terminal & VS Code", action: #selector(toggleIncludeTerminalAndEditor), keyEquivalent: "")
             termItem.state = includeTerminalAndEditor ? .on : .off
             menu.addItem(termItem)
@@ -533,6 +559,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func toggleIncludeClaude() {
         includeClaudeDesktop.toggle()
         UserDefaults.standard.set(includeClaudeDesktop, forKey: "AIContextMeter.includeClaudeDesktop")
+        syncPanelVisibilityForFrontmostApp()
+    }
+
+    @objc private func toggleIncludeCodex() {
+        includeCodexDesktop.toggle()
+        UserDefaults.standard.set(includeCodexDesktop, forKey: "AIContextMeter.includeCodexDesktop")
         syncPanelVisibilityForFrontmostApp()
     }
 

@@ -21,6 +21,13 @@ struct HUDView: View {
         return store.frontmostMode == .claudeDesktop
     }
 
+    private var isCodexActive: Bool {
+        if let s = store.snapshot {
+            return s.mode == .codexDesktop || s.sourceLabel == "Codex"
+        }
+        return store.frontmostMode == .codexDesktop
+    }
+
     private var panelBg: Color {
         isDark ? Color(red: 0.075, green: 0.080, blue: 0.092) : Color(red: 0.985, green: 0.986, blue: 0.992)
     }
@@ -61,8 +68,12 @@ struct HUDView: View {
         isDark ? Color(red: 0.89, green: 0.52, blue: 0.36) : Color(red: 0.82, green: 0.42, blue: 0.26)
     }
 
+    private var codexAccent: Color {
+        isDark ? Color(red: 0.14, green: 0.78, blue: 0.58) : Color(red: 0.04, green: 0.56, blue: 0.40)
+    }
+
     private var activeAccent: Color {
-        isClaudeActive ? claudeAccent : accentBlue
+        isClaudeActive ? claudeAccent : (isCodexActive ? codexAccent : accentBlue)
     }
 
     var body: some View {
@@ -122,6 +133,9 @@ struct HUDView: View {
         if lower.contains("opus") { return claudeAccent }
         if lower.contains("sonnet") { return Color(red: 0.55, green: 0.36, blue: 0.96) }
         if lower.contains("haiku") || lower.contains("flash") { return Color(red: 0.06, green: 0.73, blue: 0.51) }
+        if lower.contains("astra") { return codexAccent }
+        if lower.contains("sol") { return Color(red: 0.55, green: 0.36, blue: 0.96) }
+        if lower.contains("gpt-5") { return accentBlue }
         if lower.contains("gpt") || lower.contains("codex") { return Color(red: 0.66, green: 0.33, blue: 0.97) }
         let palette: [Color] = [
             activeAccent,
@@ -327,7 +341,7 @@ struct HUDView: View {
                         Text(sourceShortBadge(s.sourceLabel))
                             .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                             .tracking(0.5)
-                            .foregroundStyle(isClaudeActive ? claudeAccent : .secondary)
+                            .foregroundStyle(isClaudeActive ? claudeAccent : (isCodexActive ? codexAccent : .secondary))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
                             .background(surfaceBg)
@@ -339,7 +353,7 @@ struct HUDView: View {
                             .padding(.bottom, 4)
                             .hudTooltip(
                                 title: "Nguồn: \(s.sourceLabel)",
-                                detail: "Tự bắt phiên theo app đang mở (Antigravity / Claude / Terminal / VS Code).",
+                                detail: "Tự bắt phiên theo app đang mở (Antigravity / Claude / Codex / Terminal / VS Code).",
                                 alignTop: false,
                                 activeTip: $store.activeTip
                             )
@@ -1051,6 +1065,21 @@ struct HUDView: View {
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             }
+                        } else if !s.codexQuota.isEmpty {
+                            let target = s.codexQuota.first(where: { $0.windowLabel == "5 giờ" }) ?? s.codexQuota[0]
+                            Circle()
+                                .fill(quotaColor(target.remainingPercent))
+                                .frame(width: 6, height: 6)
+                            Text("5h \(Int(target.remainingPercent.rounded()))%")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(quotaColor(target.remainingPercent))
+                            if !target.resetText.isEmpty {
+                                Text("· \(target.resetText)")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
                         } else {
                             Circle()
                                 .fill(activeAccent)
@@ -1069,13 +1098,17 @@ struct HUDView: View {
                 }
                 .buttonStyle(.plain)
                 .hudTooltip(
-                    title: s.mode == .antigravity ? "Hạn mức Quota" : "Chi tiêu gần đây",
+                    title: (s.mode == .antigravity || !s.codexQuota.isEmpty) ? "Hạn mức Quota" : "Chi tiêu gần đây",
                     detail: {
                         if s.mode == .antigravity, case .loaded(let buckets, _) = store.quotaStatus, !buckets.isEmpty {
                             let isClaudeModel = s.pricing.provider == "Anthropic"
                             let matchGroup = isClaudeModel ? "Claude / GPT" : "Gemini"
                             let groupBuckets = buckets.filter { $0.groupName == matchGroup }
                             let target = groupBuckets.first(where: { $0.windowLabel == "5 giờ" }) ?? groupBuckets.first ?? buckets[0]
+                            return "\(target.groupName) (\(target.windowLabel)) còn \(Int(target.remainingPercent.rounded()))% · Bấm mở Usage."
+                        }
+                        if !s.codexQuota.isEmpty {
+                            let target = s.codexQuota.first(where: { $0.windowLabel == "5 giờ" }) ?? s.codexQuota[0]
                             return "\(target.groupName) (\(target.windowLabel)) còn \(Int(target.remainingPercent.rounded()))% · Bấm mở Usage."
                         }
                         return "5h qua: \(Fmt.usd(s.usage.last5h.usd)) · Hôm nay: \(Fmt.usd(s.usage.today.usd)). Bấm mở tab Usage."
@@ -1208,6 +1241,57 @@ struct HUDView: View {
                         Text(msg)
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
+                    }
+                }
+
+                hairline
+            } else if !s.codexQuota.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("QUOTA TÀI KHOẢN (CODEX)")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .tracking(0.8)
+                        .foregroundStyle(.secondary)
+
+                    VStack(spacing: 7) {
+                        ForEach(s.codexQuota) { b in
+                            VStack(alignment: .leading, spacing: 3.5) {
+                                HStack {
+                                    Text("\(b.groupName) · \(b.windowLabel)")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(Int(b.remainingPercent.rounded()))% còn")
+                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(quotaColor(b.remainingPercent))
+                                }
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .fill(Color.primary.opacity(0.09))
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .fill(quotaColor(b.remainingPercent))
+                                            .frame(width: max(3, geo.size.width * CGFloat(b.remainingPercent / 100.0)))
+                                    }
+                                }
+                                .frame(height: 4)
+                                if !b.resetText.isEmpty {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "clock")
+                                            .font(.system(size: 8.5))
+                                        Text("Reset: \(b.resetText)")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                    }
+                                    .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .hudTooltip(
+                                title: "Quota \(b.groupName) · \(b.windowLabel)",
+                                detail: "Còn lại \(Int(b.remainingPercent.rounded()))% · Reset: \(b.resetText).",
+                                alignTop: false,
+                                activeTip: $store.activeTip
+                            )
+                        }
                     }
                 }
 

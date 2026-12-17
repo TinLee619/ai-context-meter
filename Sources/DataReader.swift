@@ -27,6 +27,7 @@ final class DataReader {
     private lazy var claudeCliSessionsRoot = home.appendingPathComponent(".claude/sessions")
     private lazy var desktopSessionsRoot = home.appendingPathComponent("Library/Application Support/Claude/claude-code-sessions")
     private lazy var codexSessionsRoot = home.appendingPathComponent(".codex/sessions")
+    private lazy var codexSessionIndexFile = home.appendingPathComponent(".codex/session_index.jsonl")
 
     private let cacheLock = NSLock()
     private var transcriptCache: [String: CachedTranscript] = [:]
@@ -208,7 +209,8 @@ final class DataReader {
             latestModel: latestModel,
             steps: steps,
             contextWindowOverride: nil,
-            lastContextOverride: nil
+            lastContextOverride: nil,
+            codexQuota: []
         )
 
         cacheLock.lock()
@@ -426,7 +428,8 @@ final class DataReader {
             latestModel: latestModel,
             steps: steps,
             contextWindowOverride: windowOverride,
-            lastContextOverride: nil
+            lastContextOverride: nil,
+            codexQuota: []
         )
 
         cacheLock.lock()
@@ -435,7 +438,93 @@ final class DataReader {
         return result
     }
 
-    // MARK: - Codex CLI Parser
+    // MARK: - Codex Desktop & CLI Parser
+
+    private func loadCodexSessionIndex() -> [String: (title: String, updatedNs: Int64)] {
+        guard let content = try? String(contentsOf: codexSessionIndexFile, encoding: .utf8) else { return [:] }
+        var map: [String: (title: String, updatedNs: Int64)] = [:]
+        for rawLine in content.split(separator: "\n") {
+            guard let data = String(rawLine).data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let id = obj["id"] as? String, !id.isEmpty,
+                  let name = obj["thread_name"] as? String
+            else { continue }
+            let cleanTitle = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanTitle.isEmpty { continue }
+            let dt = Self.parseIsoDate(obj["updated_at"] as? String)
+            let updatedNs = dt.map { Int64($0.timeIntervalSince1970 * 1_000_000_000) } ?? 0
+            if let existing = map[id] {
+                if updatedNs >= existing.updatedNs {
+                    map[id] = (cleanTitle, updatedNs)
+                }
+            } else {
+                map[id] = (cleanTitle, updatedNs)
+            }
+        }
+        return map
+    }
+
+    private func codexThreadId(from url: URL) -> String {
+        let stem = url.deletingPathExtension().lastPathComponent
+        if stem.hasPrefix("rollout-"), stem.count > 36 {
+            let candidate = String(stem.suffix(36))
+            if candidate.filter({ $0 == "-" }).count == 4 {
+                return candidate
+            }
+        }
+        return stem
+    }
+
+    private func formatEpochResetDate(_ date: Date) -> String {
+        let diff = date.timeIntervalSinceNow
+        if diff <= 0 { return "sắp reset" }
+        let hours = Int(diff) / 3600
+        let mins = (Int(diff) % 3600) / 60
+        let tf = DateFormatter()
+        tf.locale = Locale(identifier: "vi_VN")
+        if hours < 24 {
+            tf.dateFormat = "HH:mm"
+            if hours > 0 { return "còn \(hours)g\(mins)p (\(tf.string(from: date)))" }
+            return "còn \(max(1, mins))p (\(tf.string(from: date)))"
+        }
+        tf.dateFormat = "EEE HH:mm"
+        return tf.string(from: date)
+    }
+
+    private func formatEpochResetTime(_ epochSec: Double?) -> String {
+        guard let epochSec = epochSec, epochSec > 0 else { return "" }
+        return formatEpochResetDate(Date(timeIntervalSince1970: epochSec))
+    }
+
+    private func parseCodexRateLimits(_ rl: [String: Any]) -> [QuotaBucket] {
+        var buckets: [QuotaBucket] = []
+        for slot in ["primary", "secondary"] {
+            guard let dict = rl[slot] as? [String: Any] else { continue }
+            guard let usedPct = (dict["used_percent"] as? NSNumber)?.doubleValue else { continue }
+            let winMin = (dict["window_minutes"] as? NSNumber)?.intValue ?? (slot == "primary" ? 300 : 10080)
+            let winLabel: String
+            if winMin <= 360 { winLabel = "5 giờ" }
+            else if winMin >= 10_000 { winLabel = "Tuần" }
+            else { winLabel = "\(max(1, winMin / 60)) giờ" }
+
+            var resetStr = ""
+            if let epoch = (dict["resets_at"] as? NSNumber)?.doubleValue {
+                resetStr = formatEpochResetTime(epoch)
+            } else if let iso = dict["resets_at"] as? String {
+                resetStr = formatResetTime(iso)
+            }
+
+            let remaining = max(0.0, min(100.0, 100.0 - usedPct))
+            buckets.append(QuotaBucket(
+                id: "Codex-\(slot)",
+                groupName: "Codex",
+                windowLabel: winLabel,
+                remainingPercent: remaining,
+                resetText: resetStr
+            ))
+        }
+        return buckets
+    }
 
     private func parseCodexJsonlCached(at url: URL) -> CachedTranscript? {
         guard let stat = fileStat(url.path), stat.size > 0 else { return nil }
@@ -454,6 +543,7 @@ final class DataReader {
         var contextWindow: Int? = nil
         var steps: [TranscriptStep] = []
         var lastContextStep: TranscriptStep? = nil
+        var latestQuota: [QuotaBucket] = []
 
         var prevTotalIn = 0
         var prevTotalCached = 0
@@ -497,86 +587,95 @@ final class DataReader {
                 let pt = payload["type"] as? String ?? ""
                 if pt == "user_message", title.isEmpty, let msg = payload["message"] as? String, !msg.isEmpty {
                     title = extractTitle(from: msg)
-                } else if pt == "token_count", let info = payload["info"] as? [String: Any] {
-                    if let cw = (info["model_context_window"] as? NSNumber)?.intValue, cw > 0 {
-                        contextWindow = cw
-                    }
-                    let ts = Self.parseIsoDate(obj["timestamp"] as? String)
-
-                    if let last = info["last_token_usage"] as? [String: Any] {
-                        let rawIn = (last["input_tokens"] as? NSNumber)?.intValue ?? 0
-                        let cached = (last["cached_input_tokens"] as? NSNumber)?.intValue ?? 0
-                        let out = (last["output_tokens"] as? NSNumber)?.intValue ?? 0
-                        let tot = (last["total_tokens"] as? NSNumber)?.intValue ?? 0
-                        let fresh = max(0, rawIn - cached)
-                        if fresh > 0 || cached > 0 || out > 0 {
-                            lastContextStep = TranscriptStep(
-                                stepIndex: steps.count,
-                                createdAt: ts,
-                                model: latestModel,
-                                inputTokens: fresh,
-                                cacheWrite5mTokens: 0,
-                                cacheWrite1hTokens: 0,
-                                cacheReadTokens: cached,
-                                outputTokens: out
-                            )
-                        } else if tot > 0 {
-                            lastContextStep = TranscriptStep(
-                                stepIndex: steps.count,
-                                createdAt: ts,
-                                model: latestModel,
-                                inputTokens: tot,
-                                cacheWrite5mTokens: 0,
-                                cacheWrite1hTokens: 0,
-                                cacheReadTokens: 0,
-                                outputTokens: 0
-                            )
+                } else if pt == "token_count" {
+                    if let rl = payload["rate_limits"] as? [String: Any] {
+                        let parsedQuota = parseCodexRateLimits(rl)
+                        if !parsedQuota.isEmpty {
+                            latestQuota = parsedQuota
                         }
                     }
 
-                    if let total = info["total_token_usage"] as? [String: Any] {
-                        let curIn = (total["input_tokens"] as? NSNumber)?.intValue ?? 0
-                        let curCached = (total["cached_input_tokens"] as? NSNumber)?.intValue ?? 0
-                        let curOut = (total["output_tokens"] as? NSNumber)?.intValue ?? 0
-                        let curAll = (total["total_tokens"] as? NSNumber)?.intValue ?? 0
+                    if let info = payload["info"] as? [String: Any] {
+                        if let cw = (info["model_context_window"] as? NSNumber)?.intValue, cw > 0 {
+                            contextWindow = cw
+                        }
+                        let ts = Self.parseIsoDate(obj["timestamp"] as? String)
 
-                        if curIn > 0 || curCached > 0 || curOut > 0 {
-                            let curFresh = max(0, curIn - curCached)
-                            let prevFresh = max(0, prevTotalIn - prevTotalCached)
-                            let dFresh = curIn >= prevTotalIn ? max(0, curFresh - prevFresh) : curFresh
-                            let dCached = curCached >= prevTotalCached ? (curCached - prevTotalCached) : curCached
-                            let dOut = curOut >= prevTotalOut ? (curOut - prevTotalOut) : curOut
-                            if dFresh > 0 || dCached > 0 || dOut > 0 {
-                                steps.append(TranscriptStep(
+                        if let last = info["last_token_usage"] as? [String: Any] {
+                            let rawIn = (last["input_tokens"] as? NSNumber)?.intValue ?? 0
+                            let cached = (last["cached_input_tokens"] as? NSNumber)?.intValue ?? 0
+                            let out = (last["output_tokens"] as? NSNumber)?.intValue ?? 0
+                            let tot = (last["total_tokens"] as? NSNumber)?.intValue ?? 0
+                            let fresh = max(0, rawIn - cached)
+                            if fresh > 0 || cached > 0 || out > 0 {
+                                lastContextStep = TranscriptStep(
                                     stepIndex: steps.count,
                                     createdAt: ts,
                                     model: latestModel,
-                                    inputTokens: dFresh,
+                                    inputTokens: fresh,
                                     cacheWrite5mTokens: 0,
                                     cacheWrite1hTokens: 0,
-                                    cacheReadTokens: dCached,
-                                    outputTokens: dOut
-                                ))
-                            }
-                            prevTotalIn = curIn
-                            prevTotalCached = curCached
-                            prevTotalOut = curOut
-                            prevTotalAll = curAll
-                        } else if curAll > 0 {
-                            let dAll = curAll >= prevTotalAll ? (curAll - prevTotalAll) : curAll
-                            if dAll > 0 {
-                                steps.append(TranscriptStep(
+                                    cacheReadTokens: cached,
+                                    outputTokens: out
+                                )
+                            } else if tot > 0 {
+                                lastContextStep = TranscriptStep(
                                     stepIndex: steps.count,
                                     createdAt: ts,
                                     model: latestModel,
-                                    inputTokens: dAll,
+                                    inputTokens: tot,
                                     cacheWrite5mTokens: 0,
                                     cacheWrite1hTokens: 0,
                                     cacheReadTokens: 0,
                                     outputTokens: 0
-                                ))
+                                )
                             }
-                            prevTotalAll = curAll
+                        }
+
+                        if let total = info["total_token_usage"] as? [String: Any] {
+                            let curIn = (total["input_tokens"] as? NSNumber)?.intValue ?? 0
+                            let curCached = (total["cached_input_tokens"] as? NSNumber)?.intValue ?? 0
+                            let curOut = (total["output_tokens"] as? NSNumber)?.intValue ?? 0
+                            let curAll = (total["total_tokens"] as? NSNumber)?.intValue ?? 0
+
+                            if curIn > 0 || curCached > 0 || curOut > 0 {
+                                let curFresh = max(0, curIn - curCached)
+                                let prevFresh = max(0, prevTotalIn - prevTotalCached)
+                                let dFresh = curIn >= prevTotalIn ? max(0, curFresh - prevFresh) : curFresh
+                                let dCached = curCached >= prevTotalCached ? (curCached - prevTotalCached) : curCached
+                                let dOut = curOut >= prevTotalOut ? (curOut - prevTotalOut) : curOut
+                                if dFresh > 0 || dCached > 0 || dOut > 0 {
+                                    steps.append(TranscriptStep(
+                                        stepIndex: steps.count,
+                                        createdAt: ts,
+                                        model: latestModel,
+                                        inputTokens: dFresh,
+                                        cacheWrite5mTokens: 0,
+                                        cacheWrite1hTokens: 0,
+                                        cacheReadTokens: dCached,
+                                        outputTokens: dOut
+                                    ))
+                                }
+                                prevTotalIn = curIn
+                                prevTotalCached = curCached
+                                prevTotalOut = curOut
+                                prevTotalAll = curAll
+                            } else if curAll > 0 {
+                                let dAll = curAll >= prevTotalAll ? (curAll - prevTotalAll) : curAll
+                                if dAll > 0 {
+                                    steps.append(TranscriptStep(
+                                        stepIndex: steps.count,
+                                        createdAt: ts,
+                                        model: latestModel,
+                                        inputTokens: dAll,
+                                        cacheWrite5mTokens: 0,
+                                        cacheWrite1hTokens: 0,
+                                        cacheReadTokens: 0,
+                                        outputTokens: 0
+                                    ))
+                                }
+                                prevTotalAll = curAll
+                            }
                         }
                     }
                 }
@@ -590,7 +689,8 @@ final class DataReader {
             latestModel: latestModel,
             steps: steps,
             contextWindowOverride: contextWindow,
-            lastContextOverride: lastContextStep
+            lastContextOverride: lastContextStep,
+            codexQuota: latestQuota
         )
 
         cacheLock.lock()
@@ -662,7 +762,8 @@ final class DataReader {
         usageSummary: LocalUsageSummary,
         previewModelId: String?,
         settings: MeterSettings,
-        fallbackModelId: String
+        fallbackModelId: String,
+        codexQuota: [QuotaBucket]? = nil
     ) -> ContextSnapshot {
         let effectiveRaw = !rawModel.isEmpty ? rawModel : cached.latestModel
         let autoPricing = PricingCatalog.resolve(rawModel: effectiveRaw, mode: "auto", custom: settings.customRates, fallbackId: fallbackModelId)
@@ -720,7 +821,12 @@ final class DataReader {
             + (Double(currentCtx) * 0.1 / 1_000_000.0) * missRate
             + (1_000.0 / 1_000_000.0) * r.outRate
 
-        var compIds = (mode == .claudeDesktop) ? PricingCatalog.claudeCompareIds : PricingCatalog.agyCompareIds
+        var compIds: [String]
+        switch mode {
+        case .claudeDesktop: compIds = PricingCatalog.claudeCompareIds
+        case .codexDesktop: compIds = PricingCatalog.codexCompareIds
+        case .antigravity, .terminalOrEditor: compIds = PricingCatalog.agyCompareIds
+        }
         if !compIds.contains(autoPricing.id) { compIds.insert(autoPricing.id, at: 0) }
         let comparisons: [ModelComparison] = compIds.compactMap { cid in
             guard let m = PricingCatalog.all.first(where: { $0.id == cid }) else { return nil }
@@ -776,6 +882,7 @@ final class DataReader {
             oneTurnUncachedUsd: oneTurnUncached,
             comparisons: comparisons,
             sessionByModel: sessionByModel,
+            codexQuota: codexQuota ?? cached.codexQuota,
             recent: summaries,
             usage: usageSummary
         )
@@ -930,6 +1037,79 @@ final class DataReader {
         )
     }
 
+    func buildCodexDesktopSnapshot(pinnedConversationId: String?, previewModelId: String?, settings: MeterSettings) -> ContextSnapshot? {
+        let fm = FileManager.default
+        let sessionIndex = loadCodexSessionIndex()
+        var codexFiles: [(id: String, url: URL, mtimeNs: Int64)] = []
+
+        if let enumCodex = fm.enumerator(at: codexSessionsRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for case let url as URL in enumCodex where url.pathExtension == "jsonl" {
+                if let st = fileStat(url.path), st.size > 0 {
+                    let sid = codexThreadId(from: url)
+                    codexFiles.append((sid, url, st.mtimeNs))
+                }
+            }
+        }
+        codexFiles.sort { $0.mtimeNs > $1.mtimeNs }
+
+        let topForUsage = Array(codexFiles.prefix(40))
+        var summaries: [ConversationSummary] = []
+        var parsedMap: [String: (title: String, cached: CachedTranscript)] = [:]
+        var usageTranscripts: [CachedTranscript] = []
+        var latestFallbackQuota: [QuotaBucket] = []
+
+        for item in topForUsage {
+            guard let cached = parseCodexJsonlCached(at: item.url) else { continue }
+            if !cached.codexQuota.isEmpty && latestFallbackQuota.isEmpty {
+                latestFallbackQuota = cached.codexQuota
+            }
+            guard !cached.steps.isEmpty else { continue }
+            usageTranscripts.append(cached)
+
+            if summaries.count < 15 {
+                let indexedTitle = sessionIndex[item.id]?.title ?? ""
+                let displayTitle = !indexedTitle.isEmpty
+                    ? indexedTitle
+                    : (!cached.firstUserTitle.isEmpty ? cached.firstUserTitle : "Codex \(item.id.prefix(8))")
+                parsedMap[item.id] = (displayTitle, cached)
+                let lastCtx = (cached.lastContextOverride ?? cached.steps.last)?.totalContext ?? 0
+                summaries.append(ConversationSummary(
+                    id: item.id,
+                    sourceLabel: "Codex",
+                    title: displayTitle,
+                    transcriptPath: item.url.path,
+                    latestModel: cached.latestModel,
+                    currentContextTokens: lastCtx,
+                    calls: cached.steps.count
+                ))
+            }
+        }
+
+        let usageSummary = computeUsageSummary(from: usageTranscripts, settings: settings, fallbackModelId: "gpt-6.2-sol")
+
+        var targetId = pinnedConversationId
+        if let tid = targetId, parsedMap[tid] == nil { targetId = nil }
+        if targetId == nil { targetId = summaries.first?.id }
+        guard let sid = targetId, let entry = parsedMap[sid] else { return nil }
+
+        let activeQuota = entry.cached.codexQuota.isEmpty ? latestFallbackQuota : entry.cached.codexQuota
+
+        return finalizeSnapshot(
+            convId: sid,
+            mode: .codexDesktop,
+            sourceLabel: "Codex",
+            title: entry.title,
+            rawModel: entry.cached.latestModel,
+            cached: entry.cached,
+            summaries: summaries,
+            usageSummary: usageSummary,
+            previewModelId: previewModelId,
+            settings: settings,
+            fallbackModelId: "gpt-6.2-sol",
+            codexQuota: activeQuota
+        )
+    }
+
     func buildTerminalAgentSnapshot(pinnedConversationId: String?, previewModelId: String?, settings: MeterSettings) -> ContextSnapshot? {
         let fm = FileManager.default
         enum AgentKind { case agyCli, claudeCode, codex }
@@ -985,7 +1165,7 @@ final class DataReader {
         if let enumCodex = fm.enumerator(at: codexSessionsRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
             for case let url as URL in enumCodex where url.pathExtension == "jsonl" {
                 if let st = fileStat(url.path), st.size > 0 {
-                    let sid = url.deletingPathExtension().lastPathComponent
+                    let sid = codexThreadId(from: url)
                     codexItems.append(Candidate(
                         id: "codex:\(sid)",
                         kind: .codex,
@@ -1003,6 +1183,7 @@ final class DataReader {
             .sorted { $0.mtimeNs > $1.mtimeNs }
 
         let desktopMeta = loadDesktopSessionMetadata()
+        let codexIndex = loadCodexSessionIndex()
         let winOverride: Int? = settings.claudeContextWindow > 0 ? settings.claudeContextWindow : nil
         var summaries: [ConversationSummary] = []
         var parsedMap: [String: (sourceLabel: String, title: String, fallbackId: String, cached: CachedTranscript)] = [:]
@@ -1020,7 +1201,7 @@ final class DataReader {
                 fallbackId = "claude-opus-5.5"
             case .codex:
                 parsed = parseCodexJsonlCached(at: item.url)
-                fallbackId = "gpt-codex"
+                fallbackId = "gpt-6.2-sol"
             }
             guard let cached = parsed, !cached.steps.isEmpty else { continue }
             usageTranscripts.append(cached)
@@ -1029,6 +1210,8 @@ final class DataReader {
             let fallbackName = "Phiên \(rawId.prefix(8))"
             let baseTitle: String
             if item.kind == .claudeCode, let t = desktopMeta[rawId]?.title, !t.isEmpty {
+                baseTitle = t
+            } else if item.kind == .codex, let t = codexIndex[rawId]?.title, !t.isEmpty {
                 baseTitle = t
             } else if !cached.firstUserTitle.isEmpty {
                 baseTitle = cached.firstUserTitle

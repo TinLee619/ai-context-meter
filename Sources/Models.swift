@@ -116,6 +116,7 @@ struct CachedTranscript {
     let steps: [TranscriptStep]
     let contextWindowOverride: Int?
     let lastContextOverride: TranscriptStep?
+    let codexQuota: [QuotaBucket]
 }
 
 struct CachedDesktopSessionMeta {
@@ -150,6 +151,7 @@ struct ModelComparison: Identifiable, Equatable {
 enum FrontmostMode: Equatable {
     case antigravity
     case claudeDesktop
+    case codexDesktop
     case terminalOrEditor
 }
 
@@ -213,6 +215,7 @@ struct ContextSnapshot: Equatable {
     let oneTurnUncachedUsd: Double
     let comparisons: [ModelComparison]
     let sessionByModel: [SessionModelRow]
+    let codexQuota: [QuotaBucket]
     let recent: [ConversationSummary]
     let usage: LocalUsageSummary
 }
@@ -294,6 +297,24 @@ enum PricingCatalog {
             longContextThreshold: nil, longInput: nil, longCacheRead: nil, longOutput: nil
         ),
         ModelPricing(
+            id: "gpt-6.2-astra", label: "GPT-6.2 Astra", provider: "OpenAI",
+            matchers: ["gpt-6.2-astra", "astra"], contextWindow: 475_000,
+            input: 3.0, cacheWrite5m: 3.0, cacheWrite1h: 3.0, cacheRead: 0.30, output: 15.0,
+            longContextThreshold: nil, longInput: nil, longCacheRead: nil, longOutput: nil
+        ),
+        ModelPricing(
+            id: "gpt-6.2-sol", label: "GPT-6.2 Sol", provider: "OpenAI",
+            matchers: ["gpt-6.2-sol", "sol"], contextWindow: 475_000,
+            input: 2.5, cacheWrite5m: 2.5, cacheWrite1h: 2.5, cacheRead: 0.25, output: 12.5,
+            longContextThreshold: nil, longInput: nil, longCacheRead: nil, longOutput: nil
+        ),
+        ModelPricing(
+            id: "gpt-5-codex", label: "GPT-5 Codex", provider: "OpenAI",
+            matchers: ["gpt-5-codex", "gpt-5.3-codex", "gpt-5.4", "gpt-5"], contextWindow: 400_000,
+            input: 2.0, cacheWrite5m: 2.0, cacheWrite1h: 2.0, cacheRead: 0.20, output: 10.0,
+            longContextThreshold: nil, longInput: nil, longCacheRead: nil, longOutput: nil
+        ),
+        ModelPricing(
             id: "gpt-mini", label: "GPT Mini", provider: "OpenAI",
             matchers: ["mini", "o4-mini"], contextWindow: 400_000,
             input: 0.50, cacheWrite5m: 0.50, cacheWrite1h: 0.50, cacheRead: 0.05, output: 2.0,
@@ -301,7 +322,7 @@ enum PricingCatalog {
         ),
         ModelPricing(
             id: "gpt-codex", label: "Codex / GPT", provider: "OpenAI",
-            matchers: ["gpt-6", "gpt-5", "codex", "o3"], contextWindow: 400_000,
+            matchers: ["gpt-6", "codex", "o3"], contextWindow: 400_000,
             input: 2.50, cacheWrite5m: 2.50, cacheWrite1h: 2.50, cacheRead: 0.25, output: 15.0,
             longContextThreshold: nil, longInput: nil, longCacheRead: nil, longOutput: nil
         ),
@@ -315,6 +336,11 @@ enum PricingCatalog {
     static let claudeCompareIds = [
         "claude-opus-5.5", "claude-sonnet-5.5", "claude-haiku-5.5",
         "claude-opus-4.6", "claude-sonnet-4.6", "gemini-4-neon",
+    ]
+
+    static let codexCompareIds = [
+        "gpt-6.2-astra", "gpt-6.2-sol", "gpt-5-codex",
+        "gpt-mini", "claude-opus-5.5", "gemini-4-neon",
     ]
 
     static func resolve(rawModel: String, mode: String, custom: MeterSettings.CustomRates, fallbackId: String = "gemini-3.1-pro") -> ModelPricing {

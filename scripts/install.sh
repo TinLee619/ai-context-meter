@@ -34,7 +34,11 @@ cat > "$PLIST_PATH" <<EOF
 EOF
 
 launchctl bootout "gui/$UID_NUM/local.ai.context-meter" >/dev/null 2>&1 || true
-launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
+sleep 0.4
+if ! launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH" 2>/dev/null; then
+  sleep 0.8
+  launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
+fi
 launchctl kickstart -k "gui/$UID_NUM/local.ai.context-meter"
 
 echo "Installed & started: $TARGET_APP"

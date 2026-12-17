@@ -135,6 +135,12 @@ final class MeterStore: ObservableObject {
                     previewModelId: preview,
                     settings: freshSettings
                 )
+            case .codexDesktop:
+                snap = DataReader.shared.buildCodexDesktopSnapshot(
+                    pinnedConversationId: pinned,
+                    previewModelId: preview,
+                    settings: freshSettings
+                )
             case .terminalOrEditor:
                 snap = DataReader.shared.buildTerminalAgentSnapshot(
                     pinnedConversationId: pinned,
