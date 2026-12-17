@@ -390,12 +390,19 @@ enum PricingCatalog {
     private static let lock = NSLock()
     private static var remoteOverrides: [ModelPricing] = []
     private static var localOverrides: [ModelPricing] = []
+    private static var catalogRevision: Int = 0
     private static var activeCatalog: [ModelPricing] = builtIn
 
     static var all: [ModelPricing] {
         lock.lock()
         defer { lock.unlock() }
         return activeCatalog
+    }
+
+    static var revision: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return catalogRevision
     }
 
     private static func rebuildLocked() {
@@ -415,6 +422,7 @@ enum PricingCatalog {
             }
         }
         activeCatalog = merged
+        catalogRevision &+= 1
     }
 
     static func applyRemoteOverrides(_ overrides: [ModelPricing]) {

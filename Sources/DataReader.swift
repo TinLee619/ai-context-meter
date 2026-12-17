@@ -41,9 +41,18 @@ final class DataReader {
     private lazy var codexStateDbFile = home.appendingPathComponent(".codex/state_5.sqlite")
     private lazy var codexStateWalFile = home.appendingPathComponent(".codex/state_5.sqlite-wal")
 
+    private struct CachedAnnotation {
+        let mtimeNs: Int64
+        let size: Int64
+        let title: String?
+        let viewNs: Int64
+    }
+
     private let cacheLock = NSLock()
     private var transcriptCache: [String: CachedTranscript] = [:]
     private var desktopMetaCache: [String: CachedDesktopSessionMeta] = [:]
+    private var annotationCache: [String: CachedAnnotation] = [:]
+    private var usageSummaryCache: [String: (key: String, summary: LocalUsageSummary)] = [:]
     private var codexThreadsCacheKey: (Int64, Int64, Int64, Int64) = (0, 0, 0, 0)
     private var codexThreadsCache: [CodexThreadMeta] = []
     private var pricingFileStatKey: (TimeInterval, Int64) = (-2, -1)
@@ -229,8 +238,26 @@ final class DataReader {
         for root in annotationRoots {
             guard let files = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
             for file in files where file.pathExtension == "pbtxt" {
+                guard let st = fileStat(file.path) else { continue }
                 let id = file.deletingPathExtension().lastPathComponent
-                let info = parseAnnotationFile(file)
+                let info: (title: String?, viewNs: Int64, mtimeNs: Int64)
+                cacheLock.lock()
+                let hit = annotationCache[file.path]
+                cacheLock.unlock()
+                if let hit = hit, hit.mtimeNs == st.mtimeNs, hit.size == st.size {
+                    info = (hit.title, hit.viewNs, hit.mtimeNs)
+                } else {
+                    let parsed = parseAnnotationFile(file)
+                    info = parsed
+                    cacheLock.lock()
+                    annotationCache[file.path] = CachedAnnotation(
+                        mtimeNs: parsed.mtimeNs,
+                        size: st.size,
+                        title: parsed.title,
+                        viewNs: parsed.viewNs
+                    )
+                    cacheLock.unlock()
+                }
                 if let existing = map[id] {
                     if info.mtimeNs > existing.mtimeNs {
                         map[id] = (info.title ?? existing.title, max(info.viewNs, existing.viewNs), info.mtimeNs)
@@ -847,6 +874,31 @@ final class DataReader {
 
     // MARK: - Aggregation & Snapshot Builders
 
+    private func computeUsageSummaryCached(cacheId: String, transcripts: [CachedTranscript], settings: MeterSettings, fallbackModelId: String) -> LocalUsageSummary {
+        var xorSig: Int64 = 0
+        var sumSig: Int64 = 0
+        for t in transcripts {
+            let sig = t.mtimeNs ^ (t.fileSize &* 1_000_003)
+            xorSig ^= sig
+            sumSig = sumSig &+ sig
+        }
+        let bucket30s = Int(Date().timeIntervalSince1970 / 30.0)
+        let key = "\(cacheId)|\(transcripts.count)|\(xorSig)|\(sumSig)|\(bucket30s)|\(settings.claudeContextWindow)|\(PricingCatalog.revision)|\(fallbackModelId)"
+
+        cacheLock.lock()
+        let hit = usageSummaryCache[cacheId]
+        cacheLock.unlock()
+        if let hit = hit, hit.key == key {
+            return hit.summary
+        }
+
+        let computed = computeUsageSummary(from: transcripts, settings: settings, fallbackModelId: fallbackModelId)
+        cacheLock.lock()
+        usageSummaryCache[cacheId] = (key, computed)
+        cacheLock.unlock()
+        return computed
+    }
+
     private func computeUsageSummary(from transcripts: [CachedTranscript], settings: MeterSettings, fallbackModelId: String) -> LocalUsageSummary {
         let now = Date()
         let cutoff5h = now.addingTimeInterval(-5 * 3600)
@@ -1034,6 +1086,33 @@ final class DataReader {
         )
     }
 
+    func sessionWatchDirectories() -> [URL] {
+        let fm = FileManager.default
+        var dirs: [URL] = []
+        var seen = Set<String>()
+        func addIfDir(_ url: URL) {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue, !seen.contains(url.path) {
+                seen.insert(url.path)
+                dirs.append(url)
+            }
+        }
+
+        for r in annotationRoots { addIfDir(r) }
+        addIfDir(home.appendingPathComponent(".codex"))
+
+        addIfDir(desktopSessionsRoot)
+        if let topSubs = try? fm.contentsOfDirectory(at: desktopSessionsRoot, includingPropertiesForKeys: nil) {
+            for sub in topSubs {
+                addIfDir(sub)
+                if let nested = try? fm.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil) {
+                    for leaf in nested { addIfDir(leaf) }
+                }
+            }
+        }
+        return Array(dirs.prefix(32))
+    }
+
     func buildAntigravitySnapshot(pinnedConversationId: String?, previewModelId: String?, settings: MeterSettings) -> ContextSnapshot? {
         let fm = FileManager.default
         let annotations = loadAnnotations()
@@ -1085,7 +1164,7 @@ final class DataReader {
         }
 
         let allCached = candidates.compactMap { parsedMap[$0.id]?.cached ?? parseAntigravityTranscriptCached(at: $0.url) }
-        let usageSummary = computeUsageSummary(from: allCached, settings: settings, fallbackModelId: "gemini-3.1-pro")
+        let usageSummary = computeUsageSummaryCached(cacheId: "agy", transcripts: allCached, settings: settings, fallbackModelId: "gemini-3.1-pro")
 
         var targetId = pinnedConversationId
         if let tid = targetId, parsedMap[tid] == nil { targetId = nil }
@@ -1159,7 +1238,7 @@ final class DataReader {
         }
 
         let usageTranscripts = topForUsage.compactMap { parsedMap[$0.id]?.cached ?? parseClaudeJsonlCached(at: $0.url, windowOverride: winOverride) }
-        let usageSummary = computeUsageSummary(from: usageTranscripts, settings: settings, fallbackModelId: "claude-opus-5.5")
+        let usageSummary = computeUsageSummaryCached(cacheId: "claude", transcripts: usageTranscripts, settings: settings, fallbackModelId: "claude-opus-5.5")
 
         var targetId = pinnedConversationId
         if let tid = targetId, parsedMap[tid] == nil { targetId = nil }
@@ -1249,7 +1328,7 @@ final class DataReader {
             }
         }
 
-        let usageSummary = computeUsageSummary(from: usageTranscripts, settings: settings, fallbackModelId: "gpt-6.2-sol")
+        let usageSummary = computeUsageSummaryCached(cacheId: "codex", transcripts: usageTranscripts, settings: settings, fallbackModelId: "gpt-6.2-sol")
 
         var targetId = pinnedConversationId
         if let tid = targetId, parsedMap[tid] == nil { targetId = nil }
@@ -1399,7 +1478,7 @@ final class DataReader {
             ))
         }
 
-        let usageSummary = computeUsageSummary(from: usageTranscripts, settings: settings, fallbackModelId: "gemini-3.1-pro")
+        let usageSummary = computeUsageSummaryCached(cacheId: "terminal", transcripts: usageTranscripts, settings: settings, fallbackModelId: "gemini-3.1-pro")
 
         var targetId = pinnedConversationId
         if let tid = targetId, parsedMap[tid] == nil { targetId = nil }

@@ -402,6 +402,7 @@ struct HUDView: View {
             }
         }
         .animation(.easeOut(duration: 0.12), value: store.activeTip)
+        .animation(.easeOut(duration: 0.15), value: store.snapshot?.conversationId)
         .frame(width: 292)
         .onChange(of: store.activeTab) {
             store.activeTip = nil
@@ -611,8 +612,7 @@ struct HUDView: View {
                 if store.showSessions {
                     VStack(alignment: .leading, spacing: 2.5) {
                         Button(action: {
-                            store.pinnedConversationId = nil
-                            store.refresh()
+                            store.selectSession(nil)
                         }) {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.triangle.2.circlepath")
@@ -630,8 +630,7 @@ struct HUDView: View {
 
                         ForEach(s.recent.prefix(6)) { conv in
                             Button(action: {
-                                store.pinnedConversationId = conv.id
-                                store.refresh()
+                                store.selectSession(conv.id)
                             }) {
                                 HStack(spacing: 6) {
                                     Text(conv.title)

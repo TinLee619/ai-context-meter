@@ -1,6 +1,52 @@
 import AppKit
+import Darwin
 import Foundation
 import SwiftUI
+
+final class DirectoryWatcher {
+    private let watchQueue = DispatchQueue(label: "local.ai.context-meter.watcher", qos: .userInitiated)
+    private var sources: [DispatchSourceFileSystemObject] = []
+    private var pendingWork: DispatchWorkItem?
+    private let onChange: () -> Void
+
+    init(urls: [URL], onChange: @escaping () -> Void) {
+        self.onChange = onChange
+        for url in urls {
+            let fd = open(url.path, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .extend, .attrib],
+                queue: watchQueue
+            )
+            src.setEventHandler { [weak self] in
+                self?.scheduleTrigger()
+            }
+            src.setCancelHandler {
+                close(fd)
+            }
+            src.resume()
+            sources.append(src)
+        }
+    }
+
+    private func scheduleTrigger() {
+        pendingWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            DispatchQueue.main.async(execute: self.onChange)
+        }
+        pendingWork = work
+        watchQueue.asyncAfter(deadline: .now() + 0.035, execute: work)
+    }
+
+    deinit {
+        pendingWork?.cancel()
+        for src in sources {
+            src.cancel()
+        }
+    }
+}
 
 @MainActor
 final class MeterStore: ObservableObject {
@@ -45,6 +91,8 @@ final class MeterStore: ObservableObject {
     private var pendingRefresh = false
     private var didWarmUp = false
     private var snapshotByMode: [FrontmostMode: ContextSnapshot] = [:]
+    private var snapshotBySession: [FrontmostMode: [String: ContextSnapshot]] = [:]
+    private var directoryWatcher: DirectoryWatcher?
 
     init() {
         vndInputText = String(Int(settings.usdToVnd))
@@ -62,7 +110,10 @@ final class MeterStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             self?.warmUpOtherModes()
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: true) { [weak self] _ in
+        directoryWatcher = DirectoryWatcher(urls: DataReader.shared.sessionWatchDirectories()) { [weak self] in
+            self?.refresh(force: true)
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refresh()
             }
@@ -176,6 +227,22 @@ final class MeterStore: ObservableObject {
         }
     }
 
+    func selectSession(_ conversationId: String?) {
+        pinnedConversationId = conversationId
+        activeTip = nil
+        if let cid = conversationId,
+           let cached = snapshotBySession[frontmostMode]?[cid] {
+            let countChanged = snapshot?.sessionByModel.count != cached.sessionByModel.count
+                || snapshot?.mode != cached.mode
+            snapshot = cached
+            onMenuBarUpdate?(cached)
+            if countChanged {
+                onResizeNeeded?()
+            }
+        }
+        refresh(force: true)
+    }
+
     private func warmUpOtherModes() {
         if didWarmUp { return }
         didWarmUp = true
@@ -259,6 +326,7 @@ final class MeterStore: ObservableObject {
                 }
                 if let snap = snap {
                     self.snapshotByMode[mode] = snap
+                    self.snapshotBySession[mode, default: [:]][snap.conversationId] = snap
                 }
                 if self.frontmostMode == mode && self.snapshot != snap {
                     let countChanged = self.snapshot?.sessionByModel.count != snap?.sessionByModel.count
