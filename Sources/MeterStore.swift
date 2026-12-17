@@ -224,6 +224,8 @@ final class MeterStore: ObservableObject {
         refresh(force: true)
         if newMode == .antigravity {
             refreshQuota()
+        } else if newMode == .terminalOrEditor, case .idle = quotaStatus {
+            refreshQuota()
         }
     }
 
@@ -333,7 +335,7 @@ final class MeterStore: ObservableObject {
                         || self.snapshot?.mode != snap?.mode
                     self.snapshot = snap
                     self.onMenuBarUpdate?(snap)
-                    if countChanged {
+                    if countChanged || self.isCollapsed {
                         self.onResizeNeeded?()
                     }
                 }

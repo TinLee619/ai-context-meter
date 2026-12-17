@@ -6,6 +6,7 @@ struct CodexThreadMeta {
     let id: String
     let title: String
     let rolloutPath: String
+    let cwd: String
     let updatedAt: Int64
 }
 
@@ -19,6 +20,7 @@ final class DataReader {
     private lazy var settingsFile = appSupportRoot.appendingPathComponent("settings.json")
     private lazy var pricingFile = appSupportRoot.appendingPathComponent("pricing.json")
     private lazy var remotePricingFile = appSupportRoot.appendingPathComponent("pricing-remote.json")
+    private lazy var activeTerminalFile = appSupportRoot.appendingPathComponent("active-terminal.json")
 
     private lazy var annotationRoots: [URL] = [
         home.appendingPathComponent(".gemini/antigravity/annotations"),
@@ -53,6 +55,7 @@ final class DataReader {
     private var desktopMetaCache: [String: CachedDesktopSessionMeta] = [:]
     private var annotationCache: [String: CachedAnnotation] = [:]
     private var usageSummaryCache: [String: (key: String, summary: LocalUsageSummary)] = [:]
+    private var processTreeCache: (fetchedAt: Date, rootPid: Int, descendants: [(pid: Int, cmd: String)])?
     private var codexThreadsCacheKey: (Int64, Int64, Int64, Int64) = (0, 0, 0, 0)
     private var codexThreadsCache: [CodexThreadMeta] = []
     private var pricingFileStatKey: (TimeInterval, Int64) = (-2, -1)
@@ -580,7 +583,7 @@ final class DataReader {
         defer { sqlite3_close(db) }
 
         let sql = """
-        SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), ''), COALESCE(rollout_path, ''), COALESCE(updated_at, 0)
+        SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), ''), COALESCE(rollout_path, ''), COALESCE(cwd, ''), COALESCE(updated_at, 0)
         FROM threads
         WHERE archived = 0
         ORDER BY updated_at DESC
@@ -598,9 +601,10 @@ final class DataReader {
             let id = String(cString: idPtr)
             let title = sqlite3_column_text(stmt, 1).map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
             let rolloutPath = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? ""
-            let updatedAt = sqlite3_column_int64(stmt, 3)
+            let cwd = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
+            let updatedAt = sqlite3_column_int64(stmt, 4)
             if !id.isEmpty {
-                rows.append(CodexThreadMeta(id: id, title: title, rolloutPath: rolloutPath, updatedAt: updatedAt))
+                rows.append(CodexThreadMeta(id: id, title: title, rolloutPath: rolloutPath, cwd: cwd, updatedAt: updatedAt))
             }
         }
 
@@ -1099,6 +1103,8 @@ final class DataReader {
         }
 
         for r in annotationRoots { addIfDir(r) }
+        try? fm.createDirectory(at: appSupportRoot, withIntermediateDirectories: true)
+        addIfDir(appSupportRoot)
         addIfDir(home.appendingPathComponent(".codex"))
 
         addIfDir(desktopSessionsRoot)
@@ -1482,6 +1488,13 @@ final class DataReader {
 
         var targetId = pinnedConversationId
         if let tid = targetId, parsedMap[tid] == nil { targetId = nil }
+        if targetId == nil {
+            targetId = resolveActiveTerminalTargetId(
+                parsedMap: parsedMap,
+                summaries: summaries,
+                codexThreads: loadCodexThreadsFromSqlite()
+            )
+        }
         if targetId == nil { targetId = summaries.first?.id }
         guard let convId = targetId, let entry = parsedMap[convId] else { return nil }
 
@@ -1496,8 +1509,184 @@ final class DataReader {
             usageSummary: usageSummary,
             previewModelId: previewModelId,
             settings: settings,
-            fallbackModelId: entry.fallbackId
+            fallbackModelId: entry.fallbackId,
+            codexQuota: entry.cached.codexQuota
         )
+    }
+
+    // MARK: - Active VS Code Terminal Tab Matching
+
+    private struct ActiveTerminalState: Decodable {
+        let pid: Int?
+        let name: String?
+        let cwd: String?
+        let workspace: String?
+        let updatedAt: Double?
+    }
+
+    private func loadActiveTerminalState() -> ActiveTerminalState? {
+        guard let data = try? Data(contentsOf: activeTerminalFile),
+              let state = try? JSONDecoder().decode(ActiveTerminalState.self, from: data) else {
+            return nil
+        }
+        return state
+    }
+
+    private func loadClaudeCliSessionPidMap() -> [Int: String] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: claudeCliSessionsRoot, includingPropertiesForKeys: nil) else {
+            return [:]
+        }
+        var map: [Int: String] = [:]
+        for file in files where file.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: file),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let pid = (obj["pid"] as? NSNumber)?.intValue,
+                  let sid = obj["sessionId"] as? String, !sid.isEmpty else { continue }
+            map[pid] = sid
+        }
+        return map
+    }
+
+    private func descendantProcesses(of rootPid: Int) -> [(pid: Int, cmd: String)] {
+        cacheLock.lock()
+        if let cached = processTreeCache,
+           cached.rootPid == rootPid,
+           Date().timeIntervalSince(cached.fetchedAt) < 1.2 {
+            cacheLock.unlock()
+            return cached.descendants
+        }
+        cacheLock.unlock()
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-eo", "pid=,ppid=,args="]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            return []
+        }
+
+        let deadline = Date().addingTimeInterval(1.0)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            return []
+        }
+
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let text = String(data: data, encoding: .utf8) else { return [] }
+
+        var childrenByParent: [Int: [(pid: Int, cmd: String)]] = [:]
+        var selfCmd: String?
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+            guard parts.count >= 3,
+                  let pid = Int(parts[0]),
+                  let ppid = Int(parts[1]) else { continue }
+            let cmd = String(parts[2])
+            if pid == rootPid { selfCmd = cmd }
+            childrenByParent[ppid, default: []].append((pid, cmd))
+        }
+
+        var result: [(pid: Int, cmd: String)] = []
+        if let sc = selfCmd {
+            result.append((rootPid, sc))
+        }
+        var queue = [rootPid]
+        var visited: Set<Int> = [rootPid]
+        while !queue.isEmpty {
+            let cur = queue.removeFirst()
+            for child in childrenByParent[cur] ?? [] where !visited.contains(child.pid) {
+                visited.insert(child.pid)
+                result.append(child)
+                queue.append(child.pid)
+            }
+        }
+
+        cacheLock.lock()
+        processTreeCache = (Date(), rootPid, result)
+        cacheLock.unlock()
+        return result
+    }
+
+    private func claudeProjectSlug(for path: String) -> String {
+        path.replacingOccurrences(of: "/", with: "-")
+    }
+
+    private func resolveActiveTerminalTargetId(
+        parsedMap: [String: (sourceLabel: String, title: String, fallbackId: String, cached: CachedTranscript)],
+        summaries: [ConversationSummary],
+        codexThreads: [CodexThreadMeta]
+    ) -> String? {
+        guard let term = loadActiveTerminalState() else { return nil }
+
+        let descendants: [(pid: Int, cmd: String)]
+        if let pid = term.pid, pid > 0 {
+            descendants = descendantProcesses(of: pid)
+        } else {
+            descendants = []
+        }
+
+        // 1. Exact PID match against ~/.claude/sessions/<pid>.json
+        if !descendants.isEmpty {
+            let pidToSessionId = loadClaudeCliSessionPidMap()
+            for proc in descendants.reversed() {
+                if let sid = pidToSessionId[proc.pid] {
+                    let key = "cc:\(sid)"
+                    if parsedMap[key] != nil {
+                        return key
+                    }
+                }
+            }
+        }
+
+        // 2. Detect CLI tool running in the active terminal tab (or by tab title)
+        let cmdTexts = descendants.map { $0.cmd.lowercased() }
+        let termName = (term.name ?? "").lowercased()
+        let detectedPrefix: String?
+        if cmdTexts.contains(where: { $0.contains("claude") }) || termName.contains("claude") {
+            detectedPrefix = "cc:"
+        } else if cmdTexts.contains(where: { $0.contains("codex") }) || termName.contains("codex") {
+            detectedPrefix = "codex:"
+        } else if cmdTexts.contains(where: { $0.contains("antigravity") || $0.contains("agy") })
+            || termName.contains("agy") || termName.contains("antigravity") {
+            detectedPrefix = "agy:"
+        } else {
+            detectedPrefix = nil
+        }
+
+        let dirHint = (term.cwd?.isEmpty == false ? term.cwd : term.workspace) ?? ""
+        let pool: [ConversationSummary]
+        if let prefix = detectedPrefix {
+            let filtered = summaries.filter { $0.id.hasPrefix(prefix) }
+            pool = filtered.isEmpty ? summaries : filtered
+        } else {
+            pool = summaries
+        }
+
+        if !dirHint.isEmpty {
+            let slug = claudeProjectSlug(for: dirHint)
+            if let hit = pool.first(where: { $0.id.hasPrefix("cc:") && $0.transcriptPath.contains(slug) }) {
+                return hit.id
+            }
+            let codexIdByCwdMatch = Set(codexThreads.filter { $0.cwd == dirHint }.map { "codex:\($0.id)" })
+            if !codexIdByCwdMatch.isEmpty, let hit = pool.first(where: { codexIdByCwdMatch.contains($0.id) }) {
+                return hit.id
+            }
+        }
+
+        if detectedPrefix != nil {
+            return pool.first?.id
+        }
+        return nil
     }
 
     // MARK: - Official Antigravity CLI Quota Sync (`agy usage --json`)

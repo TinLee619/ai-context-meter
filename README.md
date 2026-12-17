@@ -35,7 +35,7 @@ chmod +x scripts/*.sh
 ./scripts/install.sh
 ```
 
-`install.sh` compiles `AIContextMeter.app`, copies it to `~/Applications/AIContextMeter.app`, and registers a `LaunchAgent` (`~/Library/LaunchAgents/local.ai.context-meter.plist`) so it starts automatically on login.
+`install.sh` compiles `AIContextMeter.app`, copies it to `~/Applications/AIContextMeter.app`, installs the lightweight VS Code bridge extension (`scripts/install-vscode-extension.sh` into `~/.vscode/extensions` for instant active terminal tab detection), and registers a `LaunchAgent` (`~/Library/LaunchAgents/local.ai.context-meter.plist`) so it starts automatically on login.
 
 ## Build Only
 

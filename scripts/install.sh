@@ -41,5 +41,7 @@ if ! launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH" 2>/dev/null; then
 fi
 launchctl kickstart -k "gui/$UID_NUM/local.ai.context-meter"
 
+"$ROOT_DIR/scripts/install-vscode-extension.sh" || true
+
 echo "Installed & started: $TARGET_APP"
 echo "LaunchAgent: $PLIST_PATH"

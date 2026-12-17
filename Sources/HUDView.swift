@@ -155,41 +155,69 @@ struct HUDView: View {
 
     // MARK: Matte Mini Pill
 
+    private func compactResetCountdown(_ raw: String) -> String {
+        if let parenRange = raw.range(of: " (") {
+            return String(raw[..<parenRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        }
+        return raw.trimmingCharacters(in: .whitespaces)
+    }
+
+    private func activeUsageQuota(_ s: ContextSnapshot) -> QuotaBucket? {
+        if (s.mode == .antigravity || s.sourceLabel == "AGY CLI"),
+           case .loaded(let buckets, _) = store.quotaStatus,
+           !buckets.isEmpty {
+            let isClaudeModel = s.pricing.provider == "Anthropic"
+            let matchGroup = isClaudeModel ? "Claude / GPT" : "Gemini"
+            let groupBuckets = buckets.filter { $0.groupName == matchGroup }
+            return groupBuckets.first(where: { $0.windowLabel == "5 giờ" }) ?? groupBuckets.first ?? buckets[0]
+        }
+        if !s.codexQuota.isEmpty {
+            return s.codexQuota.first(where: { $0.windowLabel == "5 giờ" }) ?? s.codexQuota[0]
+        }
+        return nil
+    }
+
     private var collapsedPill: some View {
-        let dotColor = levelColor(store.snapshot?.contextPercent ?? 0)
+        let activeQuota = store.snapshot.flatMap { activeUsageQuota($0) }
+        let dotColor: Color = {
+            if let q = activeQuota {
+                return quotaColor(q.remainingPercent)
+            }
+            return levelColor(store.snapshot?.contextPercent ?? 0)
+        }()
         return HStack(spacing: 7) {
             ZStack {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     Circle()
                         .fill(dotColor)
                         .frame(width: 6, height: 6)
 
                     if let s = store.snapshot {
-                        Text("\(String(format: s.contextPercent < 10 ? "%.1f" : "%.0f", s.contextPercent))%")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(dotColor)
-                        Text("·")
-                            .foregroundStyle(.tertiary)
-                        HStack(spacing: 4) {
-                            Text(Fmt.usd(s.totalUsd))
+                        if let q = activeQuota {
+                            Text("5h \(Int(q.remainingPercent.rounded()))%")
                                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                                 .monospacedDigit()
-                            Text("·")
-                                .foregroundStyle(.tertiary)
-                            Text(Fmt.vnd(s.totalUsd * s.usdToVnd, compact: true))
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(vndGreen)
+                                .foregroundStyle(quotaColor(q.remainingPercent))
+                            let countdown = compactResetCountdown(q.resetText)
+                            if !countdown.isEmpty {
+                                Text("·")
+                                    .foregroundStyle(.tertiary)
+                                Text(countdown)
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("\(String(format: s.contextPercent < 10 ? "%.1f" : "%.0f", s.contextPercent))%")
+                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(dotColor)
                         }
-                        if s.sessionByModel.count > 1 {
-                            Text("\(s.sessionByModel.count)m")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(activeAccent)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(activeAccent.opacity(isDark ? 0.16 : 0.11))
-                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        }
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text(Fmt.usd(s.totalUsd))
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
                     } else {
                         Text("AI Context Meter")
                             .font(.system(size: 11.5, weight: .semibold))
