@@ -39,6 +39,9 @@ final class MeterStore: ObservableObject {
     private let quotaQueue = DispatchQueue(label: "local.ai.context-meter.quota", qos: .utility)
     private var isFetching = false
     private var isFetchingQuota = false
+    private var pendingRefresh = false
+    private var didWarmUp = false
+    private var snapshotByMode: [FrontmostMode: ContextSnapshot] = [:]
 
     init() {
         vndInputText = String(Int(settings.usdToVnd))
@@ -46,6 +49,9 @@ final class MeterStore: ObservableObject {
         refreshQuota()
         if settings.autoVndRate {
             refreshExchangeRate(force: false)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.warmUpOtherModes()
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -109,8 +115,62 @@ final class MeterStore: ObservableObject {
         }
     }
 
-    func refresh() {
-        if isFetching { return }
+    func switchMode(to newMode: FrontmostMode) {
+        if frontmostMode == newMode { return }
+        frontmostMode = newMode
+        pinnedConversationId = nil
+        activeTip = nil
+        if let cached = snapshotByMode[newMode] {
+            let countChanged = snapshot?.sessionByModel.count != cached.sessionByModel.count || snapshot?.mode != cached.mode
+            snapshot = cached
+            onMenuBarUpdate?(cached)
+            if countChanged {
+                onResizeNeeded?()
+            }
+        }
+        refresh(force: true)
+        if newMode == .antigravity {
+            refreshQuota()
+        }
+    }
+
+    private func warmUpOtherModes() {
+        if didWarmUp { return }
+        didWarmUp = true
+        let currentSettings = settings
+        let allModes: [FrontmostMode] = [.antigravity, .claudeDesktop, .codexDesktop, .terminalOrEditor]
+        quotaQueue.async { [weak self] in
+            var warmed: [(FrontmostMode, ContextSnapshot)] = []
+            for m in allModes {
+                let snap: ContextSnapshot?
+                switch m {
+                case .antigravity:
+                    snap = DataReader.shared.buildAntigravitySnapshot(pinnedConversationId: nil, previewModelId: nil, settings: currentSettings)
+                case .claudeDesktop:
+                    snap = DataReader.shared.buildClaudeDesktopSnapshot(pinnedConversationId: nil, previewModelId: nil, settings: currentSettings)
+                case .codexDesktop:
+                    snap = DataReader.shared.buildCodexDesktopSnapshot(pinnedConversationId: nil, previewModelId: nil, settings: currentSettings)
+                case .terminalOrEditor:
+                    snap = DataReader.shared.buildTerminalAgentSnapshot(pinnedConversationId: nil, previewModelId: nil, settings: currentSettings)
+                }
+                if let snap = snap {
+                    warmed.append((m, snap))
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                for (m, snap) in warmed where self.snapshotByMode[m] == nil {
+                    self.snapshotByMode[m] = snap
+                }
+            }
+        }
+    }
+
+    func refresh(force: Bool = false) {
+        if isFetching {
+            if force { pendingRefresh = true }
+            return
+        }
         isFetching = true
 
         let pinned = pinnedConversationId
@@ -155,7 +215,10 @@ final class MeterStore: ObservableObject {
                     self.settings = freshSettings
                     self.vndInputText = String(Int(freshSettings.usdToVnd))
                 }
-                if self.snapshot != snap {
+                if let snap = snap {
+                    self.snapshotByMode[mode] = snap
+                }
+                if self.frontmostMode == mode && self.snapshot != snap {
                     let countChanged = self.snapshot?.sessionByModel.count != snap?.sessionByModel.count
                         || self.snapshot?.mode != snap?.mode
                     self.snapshot = snap
@@ -163,6 +226,10 @@ final class MeterStore: ObservableObject {
                     if countChanged {
                         self.onResizeNeeded?()
                     }
+                }
+                if self.pendingRefresh {
+                    self.pendingRefresh = false
+                    self.refresh(force: false)
                 }
             }
         }

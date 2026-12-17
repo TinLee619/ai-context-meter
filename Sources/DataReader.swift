@@ -1,5 +1,13 @@
 import Darwin
 import Foundation
+import SQLite3
+
+struct CodexThreadMeta {
+    let id: String
+    let title: String
+    let rolloutPath: String
+    let updatedAt: Int64
+}
 
 // MARK: - Cached Background Reader (Antigravity, Claude Desktop, Claude Code, Codex CLI)
 
@@ -28,10 +36,14 @@ final class DataReader {
     private lazy var desktopSessionsRoot = home.appendingPathComponent("Library/Application Support/Claude/claude-code-sessions")
     private lazy var codexSessionsRoot = home.appendingPathComponent(".codex/sessions")
     private lazy var codexSessionIndexFile = home.appendingPathComponent(".codex/session_index.jsonl")
+    private lazy var codexStateDbFile = home.appendingPathComponent(".codex/state_5.sqlite")
+    private lazy var codexStateWalFile = home.appendingPathComponent(".codex/state_5.sqlite-wal")
 
     private let cacheLock = NSLock()
     private var transcriptCache: [String: CachedTranscript] = [:]
     private var desktopMetaCache: [String: CachedDesktopSessionMeta] = [:]
+    private var codexThreadsCacheKey: (Int64, Int64, Int64, Int64) = (0, 0, 0, 0)
+    private var codexThreadsCache: [CodexThreadMeta] = []
 
     private static let secRegex = try! NSRegularExpression(pattern: #"seconds:(\d+)"#)
     private static let nanoRegex = try! NSRegularExpression(pattern: #"nanos:(\d+)"#)
@@ -440,6 +452,57 @@ final class DataReader {
 
     // MARK: - Codex Desktop & CLI Parser
 
+    private func loadCodexThreadsFromSqlite() -> [CodexThreadMeta] {
+        guard let dbStat = fileStat(codexStateDbFile.path) else { return [] }
+        let walStat = fileStat(codexStateWalFile.path)
+        let key = (dbStat.mtimeNs, dbStat.size, walStat?.mtimeNs ?? 0, walStat?.size ?? 0)
+
+        cacheLock.lock()
+        if key == codexThreadsCacheKey && !codexThreadsCache.isEmpty {
+            let cached = codexThreadsCache
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(codexStateDbFile.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db = db else {
+            return []
+        }
+        defer { sqlite3_close(db) }
+
+        let sql = """
+        SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), ''), COALESCE(rollout_path, ''), COALESCE(updated_at, 0)
+        FROM threads
+        WHERE archived = 0
+        ORDER BY updated_at DESC
+        LIMIT 80
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var rows: [CodexThreadMeta] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let idPtr = sqlite3_column_text(stmt, 0) else { continue }
+            let id = String(cString: idPtr)
+            let title = sqlite3_column_text(stmt, 1).map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            let rolloutPath = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? ""
+            let updatedAt = sqlite3_column_int64(stmt, 3)
+            if !id.isEmpty {
+                rows.append(CodexThreadMeta(id: id, title: title, rolloutPath: rolloutPath, updatedAt: updatedAt))
+            }
+        }
+
+        cacheLock.lock()
+        codexThreadsCacheKey = key
+        codexThreadsCache = rows
+        cacheLock.unlock()
+        return rows
+    }
+
     private func loadCodexSessionIndex() -> [String: (title: String, updatedNs: Int64)] {
         guard let content = try? String(contentsOf: codexSessionIndexFile, encoding: .utf8) else { return [:] }
         var map: [String: (title: String, updatedNs: Int64)] = [:]
@@ -538,7 +601,8 @@ final class DataReader {
 
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
 
-        var title = ""
+        var cwdTitle = ""
+        var userTitle = ""
         var latestModel = "gpt-6.2-sol"
         var contextWindow: Int? = nil
         var steps: [TranscriptStep] = []
@@ -567,17 +631,17 @@ final class DataReader {
 
             let hasTok = lineSlice.range(of: tokNeedle) != nil
             let hasCtx = !hasTok && lineSlice.range(of: ctxNeedle) != nil
-            let hasMeta = !hasTok && !hasCtx && lineSlice.range(of: metaNeedle) != nil
-            let hasUser = !hasTok && !hasCtx && !hasMeta && title.isEmpty && lineSlice.range(of: userNeedle) != nil
+            let hasMeta = !hasTok && !hasCtx && cwdTitle.isEmpty && lineSlice.range(of: metaNeedle) != nil
+            let hasUser = !hasTok && !hasCtx && !hasMeta && userTitle.isEmpty && lineSlice.range(of: userNeedle) != nil
             if !hasTok && !hasCtx && !hasMeta && !hasUser { continue }
 
             guard let obj = try? JSONSerialization.jsonObject(with: lineSlice) as? [String: Any] else { continue }
             let type = obj["type"] as? String ?? ""
             let payload = obj["payload"] as? [String: Any] ?? [:]
 
-            if type == "session_meta", title.isEmpty {
+            if type == "session_meta", cwdTitle.isEmpty {
                 if let cwd = payload["cwd"] as? String, !cwd.isEmpty {
-                    title = URL(fileURLWithPath: cwd).lastPathComponent
+                    cwdTitle = URL(fileURLWithPath: cwd).lastPathComponent
                 }
             } else if type == "turn_context" {
                 if let m = payload["model"] as? String, !m.isEmpty {
@@ -585,8 +649,8 @@ final class DataReader {
                 }
             } else if type == "event_msg" {
                 let pt = payload["type"] as? String ?? ""
-                if pt == "user_message", title.isEmpty, let msg = payload["message"] as? String, !msg.isEmpty {
-                    title = extractTitle(from: msg)
+                if pt == "user_message", userTitle.isEmpty, let msg = payload["message"] as? String, !msg.isEmpty {
+                    userTitle = extractTitle(from: msg)
                 } else if pt == "token_count" {
                     if let rl = payload["rate_limits"] as? [String: Any] {
                         let parsedQuota = parseCodexRateLimits(rl)
@@ -682,10 +746,11 @@ final class DataReader {
             }
         }
 
+        let finalTitle = !userTitle.isEmpty ? userTitle : cwdTitle
         let result = CachedTranscript(
             mtimeNs: stat.mtimeNs,
             fileSize: stat.size,
-            firstUserTitle: title,
+            firstUserTitle: finalTitle,
             latestModel: latestModel,
             steps: steps,
             contextWindowOverride: contextWindow,
@@ -1040,17 +1105,34 @@ final class DataReader {
     func buildCodexDesktopSnapshot(pinnedConversationId: String?, previewModelId: String?, settings: MeterSettings) -> ContextSnapshot? {
         let fm = FileManager.default
         let sessionIndex = loadCodexSessionIndex()
-        var codexFiles: [(id: String, url: URL, mtimeNs: Int64)] = []
+        let sqliteThreads = loadCodexThreadsFromSqlite()
+        let sqliteTitlesById = Dictionary(uniqueKeysWithValues: sqliteThreads.map { ($0.id, $0.title) })
+        var codexFiles: [(id: String, titleHint: String, url: URL, sortKey: Int64)] = []
+        var seenIds = Set<String>()
 
-        if let enumCodex = fm.enumerator(at: codexSessionsRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            for case let url as URL in enumCodex where url.pathExtension == "jsonl" {
-                if let st = fileStat(url.path), st.size > 0 {
-                    let sid = codexThreadId(from: url)
-                    codexFiles.append((sid, url, st.mtimeNs))
-                }
+        for t in sqliteThreads where !t.rolloutPath.isEmpty {
+            let url = URL(fileURLWithPath: t.rolloutPath)
+            if let st = fileStat(url.path), st.size > 0 {
+                let sortKey = max(t.updatedAt * 1_000_000_000, st.mtimeNs)
+                codexFiles.append((t.id, t.title, url, sortKey))
+                seenIds.insert(t.id)
             }
         }
-        codexFiles.sort { $0.mtimeNs > $1.mtimeNs }
+
+        if codexFiles.isEmpty {
+            if let enumCodex = fm.enumerator(at: codexSessionsRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for case let url as URL in enumCodex where url.pathExtension == "jsonl" {
+                    if let st = fileStat(url.path), st.size > 0 {
+                        let sid = codexThreadId(from: url)
+                        if !seenIds.contains(sid) {
+                            codexFiles.append((sid, "", url, st.mtimeNs))
+                            seenIds.insert(sid)
+                        }
+                    }
+                }
+            }
+            codexFiles.sort { $0.sortKey > $1.sortKey }
+        }
 
         let topForUsage = Array(codexFiles.prefix(40))
         var summaries: [ConversationSummary] = []
@@ -1067,10 +1149,11 @@ final class DataReader {
             usageTranscripts.append(cached)
 
             if summaries.count < 15 {
+                let sqlTitle = !item.titleHint.isEmpty ? item.titleHint : (sqliteTitlesById[item.id] ?? "")
                 let indexedTitle = sessionIndex[item.id]?.title ?? ""
-                let displayTitle = !indexedTitle.isEmpty
-                    ? indexedTitle
-                    : (!cached.firstUserTitle.isEmpty ? cached.firstUserTitle : "Codex \(item.id.prefix(8))")
+                let displayTitle = !sqlTitle.isEmpty
+                    ? sqlTitle
+                    : (!indexedTitle.isEmpty ? indexedTitle : (!cached.firstUserTitle.isEmpty ? cached.firstUserTitle : "Codex \(item.id.prefix(8))"))
                 parsedMap[item.id] = (displayTitle, cached)
                 let lastCtx = (cached.lastContextOverride ?? cached.steps.last)?.totalContext ?? 0
                 summaries.append(ConversationSummary(
@@ -1184,6 +1267,7 @@ final class DataReader {
 
         let desktopMeta = loadDesktopSessionMetadata()
         let codexIndex = loadCodexSessionIndex()
+        let sqliteCodexTitles = Dictionary(uniqueKeysWithValues: loadCodexThreadsFromSqlite().map { ($0.id, $0.title) })
         let winOverride: Int? = settings.claudeContextWindow > 0 ? settings.claudeContextWindow : nil
         var summaries: [ConversationSummary] = []
         var parsedMap: [String: (sourceLabel: String, title: String, fallbackId: String, cached: CachedTranscript)] = [:]
@@ -1210,6 +1294,8 @@ final class DataReader {
             let fallbackName = "Phiên \(rawId.prefix(8))"
             let baseTitle: String
             if item.kind == .claudeCode, let t = desktopMeta[rawId]?.title, !t.isEmpty {
+                baseTitle = t
+            } else if item.kind == .codex, let t = sqliteCodexTitles[rawId], !t.isEmpty {
                 baseTitle = t
             } else if item.kind == .codex, let t = codexIndex[rawId]?.title, !t.isEmpty {
                 baseTitle = t

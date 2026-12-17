@@ -13,6 +13,7 @@ swiftc \
   -swift-version 5 \
   -O \
   -module-cache-path /tmp/swift-module-cache \
+  -lsqlite3 \
   -framework AppKit \
   -framework SwiftUI \
   "$ROOT_DIR"/Sources/*.swift \

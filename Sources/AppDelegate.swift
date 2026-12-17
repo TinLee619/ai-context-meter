@@ -177,39 +177,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         if isAntigravityApp(front) {
-            if store.frontmostMode != .antigravity {
-                store.frontmostMode = .antigravity
-                store.pinnedConversationId = nil
-                store.refresh()
-                store.refreshQuota()
-            }
+            store.switchMode(to: .antigravity)
             showPanel()
             return
         }
         if includeClaudeDesktop && isClaudeDesktopApp(front) {
-            if store.frontmostMode != .claudeDesktop {
-                store.frontmostMode = .claudeDesktop
-                store.pinnedConversationId = nil
-                store.refresh()
-            }
+            store.switchMode(to: .claudeDesktop)
             showPanel()
             return
         }
         if includeCodexDesktop && isCodexDesktopApp(front) {
-            if store.frontmostMode != .codexDesktop {
-                store.frontmostMode = .codexDesktop
-                store.pinnedConversationId = nil
-                store.refresh()
-            }
+            store.switchMode(to: .codexDesktop)
             showPanel()
             return
         }
         if includeTerminalAndEditor && isTerminalOrEditor(front) {
-            if store.frontmostMode != .terminalOrEditor {
-                store.frontmostMode = .terminalOrEditor
-                store.pinnedConversationId = nil
-                store.refresh()
-            }
+            store.switchMode(to: .terminalOrEditor)
             showPanel()
             return
         }
